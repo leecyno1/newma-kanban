@@ -1,0 +1,8 @@
+{
+  "kanban-development": {
+    "label": "看板源码（示例，只读）",
+    "moduleId": "kanban-development",
+    "workspace": ".",
+    "editable": false
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "format": 1,
+  "title": {
+    "en": "Newma Plugins",
+    "zh": "Newma 插件"
+  },
+  "plugins": [
+    {
+      "name": "@handoff/session-sync",
+      "title": {
+        "en": "Newma Kanban",
+        "zh": "newma看板"
+      },
+      "description": "newma看板 — a five-column session and task board for DeepSeek Harness.",
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-kanban-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-kanban-dsh"
+      },
+      "metadata": {
+        "keywords": [
+          "dsh",
+          "dsh-plugin",
+          "kanban",
+          "sessions"
+        ]
+      },
+      "dist-tags": {
+        "latest": "0.3.0"
+      },
+      "versions": [
+        {
+          "version": "0.3.0",
+          "publishTimestamp": 1795783112,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-kanban-dsh",
+            "commit": "8524c25d7721568a28df2487d4eed565346d3961"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    }
+  ]
+}

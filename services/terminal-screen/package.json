@@ -1,0 +1,11 @@
+{
+  "name": "@newma-desk/terminal-screen",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Gateway-owned headless terminal state for native Agent sessions",
+  "dependencies": {
+    "@xterm/headless": "6.0.0",
+    "@xterm/addon-serialize": "0.14.0"
+  }
+}

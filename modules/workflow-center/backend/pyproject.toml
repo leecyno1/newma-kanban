@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"
+
+[project]
+name = "newma-workflow-center"
+version = "0.4.0"
+requires-python = ">=3.12"
+dependencies = ["fastapi==0.140.7", "httpx==0.28.1", "pydantic-settings==2.14.2", "uvicorn==0.51.0", "croniter==6.0.0"]
+
+[project.optional-dependencies]
+test = ["pytest==8.4.2", "pytest-asyncio==1.4.0"]
+local-sessions = ["websockets==16.1.1"]
+
+[project.scripts]
+newma-workflow = "newma_workflow.workflow_runtime.standalone:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["newma_workflow"]
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { file = "newma_workflow/**/*.py" }]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

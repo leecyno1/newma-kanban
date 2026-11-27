@@ -1,0 +1,35 @@
+/* Host-neutral chrome, with DSH's distinct source/lane accents and compact cards. */
+:root[data-kanban-host] {
+  --vibe-bg: #f5f5f7; --vibe-surface: #fff; --vibe-surface-raised: #fff;
+  --vibe-surface-muted: #efeff2; --vibe-surface-hover: #e9e9ef;
+  --vibe-text: #202124; --vibe-text-muted: #636570; --vibe-text-soft: #636570;
+  --vibe-border: #dedee5; --vibe-border-strong: #b2b4c0; --vibe-accent: #2563eb;
+}
+:root[data-kanban-host][data-theme=dark] {
+  --vibe-bg: #1c1c1e; --vibe-surface: #242426; --vibe-surface-raised: #2c2c2e;
+  --vibe-surface-muted: #303034; --vibe-surface-hover: #3a3a3e;
+  --vibe-text: #f2f2f7; --vibe-text-muted: #b1b1ba; --vibe-text-soft: #b1b1ba;
+  --vibe-border: #434348; --vibe-border-strong: #6c6c74; --vibe-accent: #60a5fa;
+}
+:root[data-kanban-host] .kb { --kb-todo: #64748b; --kb-incomplete: #d97706; --kb-running: #2563eb; --kb-review: #ea580c; --kb-done: #059669; }
+:root[data-kanban-host][data-theme=dark] .kb { --kb-todo: #94a3b8; --kb-incomplete: #fbbf24; --kb-running: #60a5fa; --kb-review: #fb923c; --kb-done: #34d399; }
+:root[data-kanban-host] .kb :is(h1,h2,h3,b,strong), :root[data-kanban-host] .kb-tabs button.active { font-weight: 500; }
+.kb-card[data-kb-tool=dsh] { --kb-source: #059669; }
+.kb-card[data-kb-tool=codex] { --kb-source: #2563eb; }
+.kb-card[data-kb-tool=qoder] { --kb-source: #9333ea; }
+.kb-card[data-kb-tool=claude] { --kb-source: #be613e; }
+.kb-card[data-kb-tool=hermes] { --kb-source: #087f91; }
+.kb-card[data-kb-tool=opencode] { --kb-source: #4d7c0f; }
+.kb-card[data-kb-tool=openclaw] { --kb-source: #be185d; }
+:root[data-theme=dark] .kb-card[data-kb-tool=dsh] { --kb-source: #34d399; }
+:root[data-theme=dark] .kb-card[data-kb-tool=codex] { --kb-source: #60a5fa; }
+:root[data-theme=dark] .kb-card[data-kb-tool=qoder] { --kb-source: #c084fc; }
+:root[data-theme=dark] .kb-card[data-kb-tool=claude] { --kb-source: #e8956d; }
+:root[data-theme=dark] .kb-card[data-kb-tool=hermes] { --kb-source: #22d3ee; }
+:root[data-theme=dark] .kb-card[data-kb-tool=opencode] { --kb-source: #a3e635; }
+:root[data-theme=dark] .kb-card[data-kb-tool=openclaw] { --kb-source: #f472b6; }
+.kb-card .kb-tool-icon { color: var(--kb-source, var(--vibe-accent)); background: color-mix(in srgb, var(--kb-source, var(--vibe-accent)) 12%, transparent); }
+.kb-handoff-route { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; padding: 6px 16px; border-bottom: 1px solid var(--vibe-border); font-size: 12px; color: var(--vibe-text-muted); }
+.kb-handoff-route button { font: inherit; color: var(--vibe-text); border: 1px solid var(--vibe-border); background: var(--vibe-surface); border-radius: 6px; padding: 3px 8px; cursor: pointer; }
+.kb-handoff-route button:disabled { opacity: .5; cursor: default; }
+.kb-handoff-route small { flex-basis: 100%; font-size: 11px; }

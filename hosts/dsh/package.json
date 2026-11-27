@@ -1,0 +1,41 @@
+{
+  "name": "@handoff/session-sync",
+  "private": true,
+  "version": "0.3.0",
+  "description": "newma看板 — a five-column session and task board for DeepSeek Harness.",
+  "homepage": "https://github.com/leecyno1/newma-kanban-dsh",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/leecyno1/newma-kanban-dsh.git"
+  },
+  "author": "Newma",
+  "keywords": ["dsh", "dsh-plugin", "kanban", "sessions"],
+  "type": "module",
+  "main": "src/main.js",
+  "files": ["src", "cordis.patch.yml", "docs/dsh-newma-sidebar.png"],
+  "engines": {
+    "dsh": "0.2.2-rc.5"
+  },
+  "exports": {
+    ".": "./src/main.js",
+    "./package.json": "./package.json",
+    "./client": "./src/client.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-session",
+        "@deepseek-ai/dsh-client-ui-sidebar",
+        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-connection"
+      ]
+    }
+  },
+  "dependencies": {
+    "react": "^19.3.1"
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "name": "@kanban/workspace",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "status": "node src/cli.mjs status",
+    "test": "node --test tests/*.test.mjs",
+    "test:core": "node src/cli.mjs test:core",
+    "test:integration": "node src/cli.mjs test:integration",
+    "test:webui": "node --test integrations/newma-webui/tests/session_board.test.cjs",
+    "test:dsh": "node src/cli.mjs test:dsh",
+    "typecheck": "node src/cli.mjs typecheck",
+    "build": "node src/cli.mjs build",
+    "build:standalone": "node src/cli.mjs build:standalone",
+    "build:sessions": "node src/cli.mjs build:sessions",
+    "merge:preview": "node src/cli.mjs merge:preview"
+  },
+  "devDependencies": {
+    "@testing-library/react": "16.3.2",
+    "jsdom": "25.0.1",
+    "react": "19.2.7",
+    "react-dom": "19.2.7",
+    "vitest": "4.1.10"
+  }
+}

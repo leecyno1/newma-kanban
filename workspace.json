@@ -1,0 +1,18 @@
+{
+  "id": "kanban",
+  "name": "newma看板",
+  "core": "./modules/workflow-center",
+  "dsh": "./hosts/dsh",
+  "desk": ".",
+  "runtime": "http://127.0.0.1:18989/mod-runtime/workflow-center/",
+  "compatibility": { "deskMod": "workflow-sessions", "dshPackage": "@handoff/session-sync", "dshPanel": "handoff" },
+  "hosts": {
+    "dsh": "adapter-included-live-acceptance-pending",
+    "newma-desk": "integration-reference-full-host-external",
+    "newma-webui": "existing-bridge-extracted-full-host-external",
+    "hermes-webui": "general-plugin-planned",
+    "hermes-desktop": "planned",
+    "codex": "planned-bar",
+    "claude": "planned-bar"
+  }
+}

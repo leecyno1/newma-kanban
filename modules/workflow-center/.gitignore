@@ -1,0 +1,16 @@
+node_modules/
+dist/
+dist-standalone/
+dist-sessions/
+dist-kanban/
+backend/dist/
+.env
+.env.local
+.venv/
+__pycache__/
+.pytest_cache/
+*.egg-info/
+*.db
+*.sqlite3
+*.db-wal
+*.db-shm
