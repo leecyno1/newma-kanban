@@ -223,6 +223,40 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
 .ho-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;padding:11px 18px;border-radius:var(--dsw-radius-md,12px);corner-shape:superellipse(1.5);background:#1e293b;color:#f1f5f9;font-size:13px;box-shadow:0 8px 28px rgba(0,0,0,.32);z-index:80;animation:ho-toast-in .2s cubic-bezier(.2,.8,.2,1)}
 .ho-toast button{border:none;background:transparent;color:#7dd3fc;font-weight:500;font-size:13px;cursor:pointer;padding:2px 6px}
 .ho-toast button:hover{text-decoration:underline}
+.ho-panel-nav{padding:6px 12px}
+.ho-panel-nav .ho-segbtn:focus-visible,.ho-transfer .ho-select:focus-visible{outline:2px solid var(--dsw-focus-ring-color,#6366f1);outline-offset:2px}
+.ho-transfer{flex:1;min-height:0;overflow:auto;background:var(--dsw-alias-bg-layer-1,#fff);padding:clamp(16px,4vw,48px) clamp(12px,4vw,32px)}
+.ho-transfer-inner{max-width:880px;margin-inline:auto}
+.ho-transfer-header,.ho-transfer-tools,.ho-transfer-row,.ho-transfer-meta,.ho-transfer-actions,.ho-transfer-confirm{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.ho-transfer-header,.ho-transfer-row{justify-content:space-between}
+.ho-transfer-header{margin-bottom:24px}
+.ho-transfer-heading{flex:1 1 280px;min-width:0}
+.ho-transfer h1,.ho-transfer h2,.ho-transfer h3,.ho-transfer p{margin:0}
+.ho-transfer h1{font-size:24px;font-weight:600;line-height:1.35}
+.ho-transfer h2{font-size:16px;font-weight:600}
+.ho-transfer h3{font-size:14px;font-weight:600;overflow-wrap:anywhere}
+.ho-transfer p{margin-top:6px;font-size:13px;line-height:1.65;color:var(--dsw-alias-label-secondary,#555)}
+.ho-transfer-state,.ho-transfer-card{border:1px solid var(--dsw-alias-border-l4,#ddd);border-radius:var(--dsw-radius-lg,16px);background:var(--dsw-alias-bg-layer-1,#fff)}
+.ho-transfer-state{display:grid;justify-items:center;padding:clamp(24px,6vw,64px) 16px;text-align:center}
+.ho-transfer-state p{max-width:32rem}
+.ho-transfer-state .ho-btn{margin-top:16px}
+.ho-transfer-symbol{display:grid;place-items:center;width:48px;height:48px;margin-bottom:14px;border-radius:var(--dsw-radius-md,12px);color:var(--ho-c-codex);background:color-mix(in srgb,var(--ho-c-codex) 11%,transparent)}
+.ho-transfer .ho-transfer-primary{background:color-mix(in srgb,var(--ho-c-codex) 12%,var(--dsw-alias-bg-layer-1,#fff));color:var(--ho-c-codex);border-color:transparent;font-weight:600}
+.ho-transfer .ho-transfer-primary:hover{background:color-mix(in srgb,var(--ho-c-codex) 18%,var(--dsw-alias-bg-layer-1,#fff))}
+.ho-transfer-tools{margin-bottom:12px}
+.ho-transfer-tools .ho-searchwrap{min-width:min(170px,100%)}
+.ho-transfer-tools .ho-search{box-sizing:border-box}
+.ho-transfer-records{display:grid;gap:10px;list-style:none;margin:0;padding:0}
+.ho-transfer-card{padding:14px 16px}
+.ho-transfer-record{flex:1 1 250px;min-width:0}
+.ho-transfer-meta{margin-top:7px;gap:8px;font-size:12px;color:var(--dsw-alias-label-secondary,#555)}
+.ho-transfer-status{padding:2px 7px;border-radius:var(--dsw-radius-sm,8px);background:var(--dsw-alias-bg-layer-2,#f4f4f5)}
+.ho-transfer-status[data-tone="review"]{color:var(--ho-c-review);background:color-mix(in srgb,var(--ho-c-review) 12%,transparent)}
+.ho-transfer-status[data-tone="done"]{color:var(--ho-c-done);background:color-mix(in srgb,var(--ho-c-done) 12%,transparent)}
+.ho-transfer-confirm{margin-top:12px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l4,#ddd)}
+.ho-transfer-confirm p{flex:1 1 220px;margin:0}
+.ho-transfer-result{overflow-wrap:anywhere}
+.ho-transfer-feedback{margin-bottom:12px;padding:10px 14px;border:1px solid var(--dsw-alias-border-l4,#ddd);border-radius:var(--dsw-radius-md,12px);font-size:13px}
 `
 
   function injectStyle() {
@@ -678,7 +712,7 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       React.createElement('label', { style: { ...rowStyle, flexWrap: 'wrap' } }, '统一看板地址',
         React.createElement('input', { type: 'url', defaultValue: s.kanbanUrl || '', placeholder: 'http://127.0.0.1:端口/mod-runtime/workflow-center/',
           onBlur: e => { if (e.target.value !== (s.kanbanUrl || '')) void update({ kanbanUrl: e.target.value }) }, style: { flex: 1, minWidth: 220 } })),
-      React.createElement('small', null, '留空使用交接矩阵；配置后复用 Kanban 的流式对话、终端和工程工具，不自动启动 Agent'),
+      React.createElement('small', null, '留空时尝试本机默认地址；使用其他端口或路径时请填写完整地址。打开看板不会启动 Agent。'),
       toggle('autoHandoff', '每次对话完成自动交棒'),
       React.createElement('label', { style: rowStyle }, '交棒目标',
         React.createElement('select', { value: s.autoTargets, onChange: e => update({ autoTargets: e.target.value }), style: { fontSize: 12 } },
@@ -729,13 +763,19 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
     if (typeof source?.getSnapshot !== 'function' || typeof source?.subscribe !== 'function') return
     const listeners = new Set()
     let generation = source.getSnapshot()?.id
-    // An initially absent generation must also withhold retained ready lists.
-    let state = generation === undefined ? 'disconnected' : 'ready'
+    let awaitingFirstConnection = generation === undefined
+    // DSH starts the client-local counter at zero and assigns 1 to the first
+    // established connection. Its session list still has to reach ready.
+    let state = generation === undefined ? 'disconnected' : generation === 1 ? 'ready' : 'reload-required'
     const changed = () => {
       const next = source.getSnapshot()?.id
       if (next === generation) return
       generation = next
-      state = next === undefined ? 'disconnected' : 'reload-required'
+      if (next === undefined) state = 'disconnected'
+      else {
+        state = awaitingFirstConnection && next === 1 ? 'ready' : 'reload-required'
+        awaitingFirstConnection = false
+      }
       for (const listener of [...listeners]) listener()
     }
     const off = source.subscribe(changed)
@@ -797,12 +837,14 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       let alive = true
       setError('')
       const parentOrigin = window.location.protocol === 'dsh-app:' && window.location.hostname === 'app' ? 'dsh-app://app' : window.location.origin
-      call('getKanban', { parentOrigin }).catch(reason => {
-        if (reason.status === 404) { if (alive) setLegacy(true); return { url: '' } }
-        throw reason
-      }).then(result => {
-        if (alive) { setUrl(result.url || ''); if (result.url) setLegacy(false) }
-      }).catch(reason => { if (alive) setError(String(reason.message || reason)) })
+      call('getKanban', { parentOrigin, tryDefault: true }).then(result => {
+        if (alive) { setUrl(result.url || ''); setLegacy(false) }
+      }).catch(reason => {
+        if (!alive) return
+        if (reason.status === 404) { setLegacy(true); setUrl(''); return }
+        setUrl(null)
+        setError('无法读取看板地址：' + String(reason.message || reason))
+      })
       return () => { alive = false }
     }, [retry])
     if (url === '') return React.createElement('div', { style: { height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' } },
@@ -812,61 +854,156 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
         React.createElement('button', { className: 'ho-btn', onClick: () => setRetry(value => value + 1) }, '重新检测')),
       configure ? React.createElement(SettingsTab, { call }) : null,
       React.createElement('div', { style: { flex: 1, minHeight: 0 } }, React.createElement(BoardPage, { ctx, call })))
-    return React.createElement('div', { style: { height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' } },
-      React.createElement('div', { className: 'ho-toolbar', style: { padding: '6px 12px' } },
-        React.createElement('button', { className: 'ho-btn', onClick: () => setMode('runtime'), 'aria-pressed': mode === 'runtime' }, 'newma看板'),
-        React.createElement('button', { className: 'ho-btn', onClick: () => setMode('handoff'), 'aria-pressed': mode === 'handoff' }, '接棒 / 交棒')),
-      error ? React.createElement('div', { role: 'alert', style: { padding: 12 } }, error,
-        React.createElement('button', { onClick: () => setRetry(v => v + 1) }, '重试连接')) : null,
-      url === null && !error ? React.createElement('p', { role: 'status' }, '正在连接 Kanban…') : null,
-      url ? React.createElement('div', { hidden: mode !== 'runtime', style: { flex: 1, minHeight: 0 } }, React.createElement(KanbanFrame, { url, ctx, call, sessions, boardConnection })) : null,
-      mode === 'handoff' ? React.createElement(TransferList, { ctx, call }) : null)
+    return React.createElement('div', { className: 'ho-page' },
+      React.createElement('nav', { className: 'ho-toolbar ho-panel-nav', 'aria-label': 'newma 看板视图' },
+        React.createElement('div', { className: 'ho-seg' },
+          React.createElement('button', { className: 'ho-segbtn', onClick: () => setMode('runtime'), 'aria-pressed': mode === 'runtime', 'data-on': mode === 'runtime' }, 'newma看板'),
+          React.createElement('button', { className: 'ho-segbtn', onClick: () => setMode('handoff'), 'aria-pressed': mode === 'handoff', 'data-on': mode === 'handoff' }, '接棒 / 交棒'))),
+      mode === 'runtime' && error ? React.createElement('div', { role: 'alert', style: { padding: 12 } }, error,
+        React.createElement('button', { onClick: () => setRetry(v => v + 1) }, '重试连接'),
+        React.createElement('button', { onClick: () => setConfigure(value => !value), 'aria-expanded': configure }, '看板设置')) : null,
+      mode === 'runtime' && url === null && !error ? React.createElement('p', { role: 'status' }, '正在连接 Kanban…') : null,
+      configure && mode === 'runtime' ? React.createElement(SettingsTab, { call }) : null,
+      url ? React.createElement('div', { hidden: mode !== 'runtime', style: { flex: 1, minHeight: 0 } },
+        React.createElement(KanbanFrame, { key: url, url, ctx, call, sessions, boardConnection, configure,
+          onConfigure: () => setConfigure(value => !value),
+          onLegacy: () => { setConfigure(false); setUrl('') } })) : null,
+      mode === 'handoff' ? React.createElement(TransferList, { ctx, call, onBackToBoard: () => setMode('runtime') }) : null)
+  }
+
+  const transferStatuses = {
+    preparing: { label: '正在读取', detail: '正在读取来源会话。' },
+    'source-failed': { label: '读取失败', tone: 'review', detail: '读取来源未完成，尚未开始导入。修复来源后可在看板重新确认接棒。' },
+    receiving: { label: '正在导入', detail: '请等待 DSH 确认导入结果。' },
+    received: { label: '已接棒', tone: 'done' },
+    returning: { label: '正在回填', detail: '请等待目标工具确认回填结果。' },
+    returned: { label: '已回填', tone: 'done' },
+    unconfirmed: { label: '待核验', tone: 'review', detail: '结果待核验，请检查宿主或目标工具中的会话，核实前请勿重复操作。' },
+  }
+  const transferDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
+
+  function TransferRecord({ row, busy, confirming, target, onOpen, onReview, onTarget, onReturn, onCancel }) {
+    const source = sourceOf(row.source)
+    const returned = row.status !== 'unconfirmed' && row.returned?.sessionId ? row.returned : null
+    const state = returned ? 'returned' : row.status
+    const status = Object.hasOwn(transferStatuses, state) ? transferStatuses[state] : { label: '状态未知' }
+    const created = Date.parse(row.createdAt)
+    return React.createElement('li', { className: 'ho-transfer-card' },
+      React.createElement('div', { className: 'ho-transfer-row' },
+        React.createElement('div', { className: 'ho-transfer-record' },
+          React.createElement('h3', null, row.title || '未命名会话'),
+          React.createElement('div', { className: 'ho-transfer-meta' },
+            React.createElement('span', { className: 'ho-srcchip', style: { '--ho-src': source.color } }, React.createElement('i', null), source.label || '未知来源'),
+            React.createElement('span', { className: 'ho-transfer-status', 'data-tone': busy === row.id ? undefined : status.tone }, busy === row.id ? '正在回填' : status.label),
+            Number.isFinite(created) ? React.createElement('time', { dateTime: new Date(created).toISOString() }, transferDate.format(created)) : null)),
+        React.createElement('div', { className: 'ho-transfer-actions' },
+          onOpen && row.hostSessionId ? React.createElement('button', { className: 'ho-btn', onClick: () => onOpen(row.hostSessionId) }, '打开 DSH 会话') : null,
+          row.hostSessionId && row.status === 'received' && !row.returned ? React.createElement('button', {
+            className: 'ho-btn', disabled: !!busy, 'aria-expanded': confirming, onClick: () => onReview(row),
+          }, '交棒回填…') : null)),
+      status.detail ? React.createElement('p', null, status.detail) : null,
+      returned ? React.createElement('p', { className: 'ho-transfer-result' }, '已回填到 ' + sourceOf(returned.target).label + ' 新会话：', React.createElement('code', null, returned.sessionId)) : null,
+      confirming ? React.createElement('div', { className: 'ho-transfer-confirm', role: 'group', 'aria-label': '确认交棒回填' },
+        React.createElement('p', null, '将宿主历史写为新会话，不覆盖原端记录'),
+        React.createElement('select', { className: 'ho-select', 'aria-label': '回填目标', value: target, onChange: event => onTarget(event.target.value) },
+          WRITE_TARGETS.map(item => React.createElement('option', { key: item.id, value: item.id }, item.label))),
+        React.createElement('button', { className: 'ho-btn ho-transfer-primary', onClick: onReturn }, '确认回填'),
+        React.createElement('button', { className: 'ho-btn', onClick: onCancel }, '取消')) : null)
   }
 
   /** Linked host sessions; returning never silently overwrites an original active session. */
-  function TransferList({ ctx, call }) {
+  function TransferList({ ctx, call, onBackToBoard }) {
     const [rows, setRows] = React.useState(null)
-    const [error, setError] = React.useState('')
+    const [readError, setReadError] = React.useState('')
+    const [actionError, setActionError] = React.useState('')
     const [busy, setBusy] = React.useState('')
     const [confirm, setConfirm] = React.useState(null)
     const [target, setTarget] = React.useState('codex')
+    const [query, setQuery] = React.useState('')
     const [retry, setRetry] = React.useState(0)
+    const writing = React.useRef(false)
     React.useEffect(() => {
       let alive = true
-      setError('')
-      call('getTransfers').then(result => { if (alive) { if (!Array.isArray(result)) throw Error('交接记录格式错误'); setRows(result) } })
-        .catch(reason => { if (alive) setError(String(reason.message || reason)) })
+      call('getTransfers').then(result => {
+        if (!Array.isArray(result)) throw Error('交接记录格式错误')
+        if (alive) {
+          setReadError('')
+          setRows(result.slice().sort((a, b) => (Date.parse(b.createdAt) || 0) - (Date.parse(a.createdAt) || 0)))
+        }
+      }).catch(reason => {
+        if (!alive) return
+        setRows(null)
+        setConfirm(null)
+        setReadError(String(reason?.message || reason))
+      })
       return () => { alive = false }
-    }, [retry])
-    const giveBack = async () => {
-      const row = confirm; setBusy(row.id); setError(''); setConfirm(null)
-      try { await call('returnTransfer', { id: row.id, target }); setRetry(value => value + 1) }
-      catch (reason) { setError(String(reason.message || reason)) }
-      finally { setBusy('') }
+    }, [call, retry])
+    const reload = () => {
+      setRows(null)
+      setReadError('')
+      setConfirm(null)
+      setRetry(value => value + 1)
     }
-    return React.createElement('section', { style: { padding: 12, overflow: 'auto', flex: 1 }, 'aria-label': '宿主接棒记录' },
-      React.createElement('p', null, '在统一看板打开原会话可直接续聊；选择“导入 DSH 接棒”后，记录出现在这里'),
-      error ? React.createElement('p', { role: 'alert' }, error,
-        React.createElement('button', { className: 'ho-btn', onClick: () => setRetry(value => value + 1) }, '重新读取记录')) : null,
-      rows === null && !error ? React.createElement('p', { role: 'status' }, '读取交接记录…') : null,
-      rows && rows.length === 0 ? React.createElement('p', null, '还没有接棒记录') : null,
-      (rows || []).map(row => React.createElement('div', { key: row.id, className: 'ho-dctrl' },
-        React.createElement('span', null, row.title), React.createElement('small', null, sourceOf(row.source).label + ' → DSH'),
-        row.hostSessionId ? React.createElement('button', { className: 'ho-btn', onClick: async () => {
-          try { await ctx.uiWorkspace.openSession(row.hostSessionId) }
-          catch (reason) { setError(String(reason.message || reason)) }
-        } }, '继续宿主对话') : null,
-        row.returned ? React.createElement('span', { role: 'status' }, '已回填到 ' + sourceOf(row.returned.target).label + ' 新会话：' + row.returned.sessionId) :
-          React.createElement('button', { className: 'ho-btn', disabled: !!busy || row.status !== 'received', onClick: () => { setConfirm(row); setTarget(WRITE_TARGETS.some(s => s.id === row.source) ? row.source : 'codex') } }, '交棒回填…'),
-        row.status === 'source-failed' ? React.createElement('small', null, '读取来源未完成，尚未开始导入；修复来源后可在看板重新确认接棒') : null,
-        row.status === 'preparing' ? React.createElement('small', null, '正在读取来源会话') : null,
-        row.status === 'receiving' ? React.createElement('small', null, '正在导入，请等待宿主回执') : null,
-        row.status === 'unconfirmed' ? React.createElement('small', null, '结果待核验，请检查宿主；不要重复导入/导出') : null)),
-      confirm ? React.createElement('div', { className: 'ho-dctrl', role: 'group', 'aria-label': '确认交棒回填' },
-        React.createElement('span', null, '将宿主历史写为新会话，不覆盖原端记录'),
-        React.createElement('select', { 'aria-label': '回填目标', value: target, onChange: event => setTarget(event.target.value) }, WRITE_TARGETS.map(source => React.createElement('option', { key: source.id, value: source.id }, source.label))),
-        React.createElement('button', { className: 'ho-btn', onClick: giveBack }, '确认回填'),
-        React.createElement('button', { className: 'ho-btn', onClick: () => setConfirm(null) }, '取消')) : null)
+    const refresh = () => { setActionError(''); reload() }
+    const giveBack = async () => {
+      if (!confirm || writing.current) return
+      writing.current = true
+      setBusy(confirm)
+      setActionError('')
+      setConfirm(null)
+      try { await call('returnTransfer', { id: confirm, target }) }
+      catch (reason) { setActionError('回填未完成：' + String(reason?.message || reason)) }
+      finally {
+        reload()
+        writing.current = false
+        setBusy('')
+      }
+    }
+    const workspace = ctx?.uiWorkspace
+    const open = async id => {
+      setActionError('')
+      try { await workspace.openSession(id) }
+      catch (reason) { setActionError('无法打开 DSH 会话：' + String(reason?.message || reason)) }
+    }
+    const review = row => {
+      setActionError('')
+      setConfirm(row.id)
+      setTarget(WRITE_TARGETS.some(item => item.id === row.source) ? row.source : 'codex')
+    }
+    const needle = query.trim().toLowerCase()
+    const visible = (rows || []).filter(row => [row.title, sourceOf(row.source).label].some(value => String(value || '').toLowerCase().includes(needle)))
+    return React.createElement('section', { className: 'ho-transfer', 'aria-label': '宿主接棒记录' },
+      React.createElement('div', { className: 'ho-transfer-inner' },
+        React.createElement('header', { className: 'ho-transfer-header' },
+          React.createElement('div', { className: 'ho-transfer-heading' },
+            React.createElement('h1', null, '接棒与交棒'),
+            React.createElement('p', null, '在 DSH 继续接棒的对话，或将对话历史回填到目标工具的新会话。')),
+          rows ? React.createElement('button', { className: 'ho-btn', disabled: !!busy, onClick: refresh }, '刷新记录') : null),
+        actionError ? React.createElement('div', { className: 'ho-transfer-feedback', role: 'alert' }, actionError) : null,
+        readError ? React.createElement('div', { className: 'ho-transfer-state', role: 'alert' },
+          React.createElement('h2', null, '暂时无法读取交接记录'),
+          React.createElement('p', null, readError),
+          React.createElement('button', { className: 'ho-btn', onClick: refresh }, '重新读取记录')) : null,
+        rows === null && !readError ? React.createElement('div', { className: 'ho-transfer-state', role: 'status' }, '正在读取交接记录…') : null,
+        rows?.length === 0 ? React.createElement('div', { className: 'ho-transfer-state' },
+          React.createElement('div', { className: 'ho-transfer-symbol' }, React.createElement(Logo, { size: 26 })),
+          React.createElement('h2', null, '还没有接棒记录'),
+          React.createElement('p', null, '在看板打开支持接棒的会话，选择「导入 DSH 接棒」并确认。导入后可在这里继续 DSH 对话。'),
+          onBackToBoard ? React.createElement('button', { className: 'ho-btn ho-transfer-primary', onClick: onBackToBoard }, '返回 newma 看板') : null) : null,
+        rows?.length ? React.createElement('div', { className: 'ho-transfer-tools' },
+          React.createElement('label', { className: 'ho-searchwrap' },
+            React.createElement('span', { className: 'ho-searchicon' }, React.createElement(SearchIcon)),
+            React.createElement('input', { className: 'ho-search', type: 'search', value: query, placeholder: '搜索标题或来源', 'aria-label': '搜索交接记录', onChange: event => { setQuery(event.target.value); setConfirm(null) } })),
+          React.createElement('span', { className: 'ho-count', role: 'status' }, visible.length + ' 条记录')) : null,
+        rows?.length > 0 && !visible.length ? React.createElement('div', { className: 'ho-transfer-state' },
+          React.createElement('h2', null, '没有匹配的记录'),
+          React.createElement('button', { className: 'ho-btn', onClick: () => setQuery('') }, '清除搜索')) : null,
+        visible.length ? React.createElement('ul', { className: 'ho-transfer-records', 'aria-label': '交接记录' }, visible.map(row =>
+          React.createElement(TransferRecord, {
+            key: row.id, row, busy, confirming: confirm === row.id, target,
+            onOpen: typeof workspace?.openSession === 'function' ? open : null, onReview: review,
+            onTarget: setTarget, onReturn: giveBack, onCancel: () => setConfirm(null),
+          }))) : null))
   }
 
   function useBoardSessionBridge(frame, url, attempt, workspace, sessions, boardConnection) {
@@ -954,7 +1091,7 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
     return () => { channel.current = null }
   }
 
-  function KanbanFrame({ url, ctx, call, sessions, boardConnection }) {
+  function KanbanFrame({ url, ctx, call, sessions, boardConnection, configure, onConfigure, onLegacy }) {
     const frame = React.useRef(null)
     const [ready, setReady] = React.useState(false)
     const [timedOut, setTimedOut] = React.useState(false)
@@ -990,7 +1127,7 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
           }
         }
         if (event.source === (frame.current && frame.current.contentWindow) && event.origin === origin
-          && event.data && event.data.protocol === 'kanban:host:v1' && event.data.type === 'ready') {
+          && event.data && event.data.protocol === 'kanban:host:v1' && event.data.type === 'ready' && event.data.host === 'dsh') {
           clearTimeout(timer); setReady(true); setTimedOut(false); appearance()
         }
       }
@@ -1037,9 +1174,11 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
           : 'DSH 连接已更新，会话列表等待新基线核验。请重载 DSH 界面后查看。',
         connectionState === 'reload-required' ? React.createElement('button', { onClick: () => window.location.reload() }, '重载 DSH 界面') : null) : null,
       !ready ? React.createElement('div', { role: timedOut ? 'alert' : 'status', style: { padding: '6px 12px', fontSize: 12 } },
-        timedOut ? '尚未确认看板就绪，请检查地址及运行版本；原会话未改动' : '正在加载统一看板…',
-        timedOut ? React.createElement('button', { onClick: () => setAttempt(v => v + 1) }, '重新加载') : null) : null,
-      React.createElement('iframe', { key: url + ':' + attempt, ref: frame, src: url, title: 'newma看板',
+        timedOut ? `尚未确认 ${new URL(url).host} 的看板就绪。请先启动 Newma Kanban 本机服务；服务已运行时检查端口、路径和版本。` : '正在加载统一看板…',
+        timedOut ? React.createElement('button', { onClick: () => setAttempt(v => v + 1) }, '重新加载') : null,
+        timedOut && onConfigure ? React.createElement('button', { onClick: onConfigure, 'aria-expanded': configure }, '看板设置') : null,
+        timedOut && onLegacy ? React.createElement('button', { onClick: onLegacy }, '打开旧交接看板') : null) : null,
+      React.createElement('iframe', { key: url + ':' + attempt, ref: frame, src: url, title: 'newma看板', hidden: !ready,
         onLoad: () => { resetSessionBridge(); frame.current.contentWindow.postMessage({ protocol: 'kanban:host:v1', type: 'probe' }, origin); appearance() },
         style: { width: '100%', flex: 1, minHeight: 0, border: 0 } }))
   }

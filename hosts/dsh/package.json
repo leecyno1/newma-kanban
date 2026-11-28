@@ -1,7 +1,7 @@
 {
   "name": "@handoff/session-sync",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "newma看板 — a five-column session and task board for DeepSeek Harness.",
   "homepage": "https://github.com/leecyno1/newma-kanban-dsh",
   "repository": {

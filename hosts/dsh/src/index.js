@@ -25,7 +25,7 @@ import openclaw from './adapters/openclaw.js'
 import { HandoffSettings } from './settings.js'
 import { HandoffBoard } from './board.js'
 import { invalidateWalks } from './catalog.js'
-import { kanbanFrameUrl } from './kanban.js'
+import { dshKanbanFrameUrl } from './kanban.js'
 import { HandoffTransfers } from './transfers.js'
 
 export const name = 'handoff'
@@ -183,7 +183,7 @@ export async function invoke(ctx, method, args, settings, board, transfers) {
       if (row && ctx.agents.get(row.hostSessionId)?.status === 'running') throw new Error('宿主仍在执行，请完成或停止后交棒')
       return transfers.giveBack(a.id, a.target, (sessionId, target) => pushTo(ctx, sessionId, target))
     }
-    case 'getKanban': return { url: kanbanFrameUrl(settings.get().kanbanUrl, 'dsh', a.parentOrigin) }
+    case 'getKanban': return { url: dshKanbanFrameUrl(settings.get().kanbanUrl, a.parentOrigin, a.tryDefault === true) }
     case 'list': return await listSessions(a)
     case 'read': return await readSession(a)
     case 'resume': return await resumeCommand(a.source, a.id)

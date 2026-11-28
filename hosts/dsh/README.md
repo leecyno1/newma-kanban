@@ -9,10 +9,12 @@
 验证宿主为 DSH Web `0.2.2-rc.5` 和 DSH NEXT `2.0.24-next`（内置 `0.2.2-rc.5`）。先在 DSH 的插件管理页安装本仓库的固定发行版本。Web CLI 也可以安装：
 
 ```sh
-dsh plugin --profile web add 'git+https://github.com/leecyno1/newma-kanban-dsh.git#v0.3.0'
+dsh plugin --profile web add 'git+https://github.com/leecyno1/newma-kanban-dsh.git#v0.3.1'
 ```
 
-五列新看板需要单独运行 [Newma Kanban 本机服务](https://github.com/leecyno1/newma-kanban#安装构建与测试)。在插件设置填写 `http://127.0.0.1:18989/mod-runtime/workflow-center/`。首次使用时启动该服务，再从 DSH 侧边栏打开看板。
+五列看板由 [Newma 原生发行包](https://github.com/leecyno1/newma-kanban/releases/tag/newma-v0.3.0) 中的本机服务提供。解压后按包内 README 启动服务，再从 DSH 侧边栏打开看板。
+
+插件默认尝试 `http://127.0.0.1:18989/mod-runtime/workflow-center/`。如果使用其他端口或路径，可以在「看板设置」填写完整地址。
 
 ## 数据和开放能力
 

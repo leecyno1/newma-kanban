@@ -58,7 +58,7 @@ services/api/.venv/bin/python scripts/serve-kanban-local.py \
   --gateway-path runtime/local/gateway.sqlite3 --targets config/targets.example.json --port 18989
 ```
 
-- **DSH**：先用测试 profile，按对应 DSH 版本的本地插件安装方式链接 `hosts/dsh`，插件身份不变。在插件设置填上面的本机 URL；默认不打开自动／定时交棒。插件依赖宿主注入的 DSH UI 模块。支持原生列表和导航的 DSH 宿主会在内嵌五列看板显示最近更新的 500 条「本机 DSH」会话，可按项目或来源筛选并打开原会话。当前接棒协议只能定位默认数据目录中的 Codex 和 OpenCode 会话。从自定义目录读取的会话仍可在原工具继续。
+- **DSH**：按[插件安装说明](hosts/dsh/README.md)安装。v0.3.1 起默认尝试上面的本机 URL，使用其他端口或路径时在「看板设置」填写。默认不打开自动／定时交棒。插件依赖宿主注入的 DSH UI 模块。支持原生列表和导航的 DSH 宿主会在内嵌五列看板显示最近更新的 500 条「本机 DSH」会话，可按项目或来源筛选并打开原会话。当前接棒协议只能定位默认数据目录中的 Codex 和 OpenCode 会话。从自定义目录读取的会话仍可在原工具继续。
 - **Desk / Newma WebUI**：使用完整宿主，复用 `workflow-sessions` 与既有连接桥。Desk 模组前端以 `VITE_LOCAL_SESSIONS_ORIGIN=http://127.0.0.1:18989` 构建为外层入口，内层由上面的本机服务提供；不把内层 URL 当成云端动作。Newma 同机回环／CSP 和右侧面板协议见 [宿主协议参考](integrations/newma-webui/README.md)。
 - **可选依赖**：终端画面和工程语言服务分别在 `services/terminal-screen`、`services/language-server` 下运行 `npm ci`。持久终端需要新机的 tmux；Hermes/OpenCode/OpenClaw 等运行环境和提供方凭据自行装配，不启用即不需要。
 

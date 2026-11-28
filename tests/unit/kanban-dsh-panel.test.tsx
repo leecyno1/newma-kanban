@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React from 'react';
 import source from '../../hosts/dsh/src/client.js?raw';
-import { cleanup, render, screen, fireEvent, act } from '@testing-library/react';
+import { cleanup, render, screen, fireEvent, act, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 
 function components() {
@@ -20,10 +20,13 @@ it('embeds the real shared page, retains its instance while opening handoff cont
   render(<KanbanPanel call={call} ctx={{}} />);
   const iframe = await screen.findByTitle('newma看板');
   expect(iframe.getAttribute('src')).toContain('18990');
+  expect(call).toHaveBeenCalledWith('getKanban', { parentOrigin: window.location.origin, tryDefault: true });
   fireEvent.click(screen.getByRole('button', { name: '接棒 / 交棒' }));
   expect(screen.getByTitle('newma看板')).toBe(iframe);
-  fireEvent.click(screen.getByRole('button', { name: 'newma看板' }));
+  expect(await screen.findByRole('heading', { name: '还没有接棒记录' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '返回 newma 看板' }));
   expect(screen.getByTitle('newma看板')).toBe(iframe);
+  expect(screen.getByRole('button', { name: 'newma看板' }).getAttribute('aria-pressed')).toBe('true');
   expect(call.mock.calls.every(([method]) => ['getKanban', 'getTransfers'].includes(method))).toBe(true);
 });
 
@@ -32,18 +35,21 @@ it('requires page-ready confirmation, reports timeout, and explicitly reloads wi
   const { KanbanFrame } = components();
   render(<KanbanFrame url="http://127.0.0.1:18990/?host=dsh" />);
   const iframe = screen.getByTitle('newma看板') as HTMLIFrameElement;
-  const ready = (origin: string) => window.dispatchEvent(new MessageEvent('message', {
-    origin, source: iframe.contentWindow, data: { protocol: 'kanban:host:v1', type: 'ready' },
+  const ready = (origin: string, host = 'dsh') => window.dispatchEvent(new MessageEvent('message', {
+    origin, source: iframe.contentWindow, data: { protocol: 'kanban:host:v1', type: 'ready', host },
   }));
   act(() => ready('http://127.0.0.1:9999'));
+  act(() => ready('http://127.0.0.1:18990', 'desk'));
   expect(screen.getByRole('status')).toBeTruthy();
+  expect(iframe.hidden).toBe(true);
   act(() => vi.advanceTimersByTime(15000));
   expect(screen.getByRole('alert').textContent).toContain('尚未确认');
   fireEvent.click(screen.getByRole('button', { name: '重新加载' }));
   const reloaded = screen.getByTitle('newma看板') as HTMLIFrameElement;
   expect(reloaded).not.toBe(iframe);
   act(() => window.dispatchEvent(new MessageEvent('message', { origin: 'http://127.0.0.1:18990', source: reloaded.contentWindow,
-    data: { protocol: 'kanban:host:v1', type: 'ready' } })));
+    data: { protocol: 'kanban:host:v1', type: 'ready', host: 'dsh' } })));
+  expect(reloaded.hidden).toBe(false);
   expect(screen.queryByRole('status')).toBeNull();
   expect(screen.queryByRole('alert')).toBeNull();
   act(() => vi.advanceTimersByTime(20000));
@@ -57,6 +63,30 @@ it('shows configuration errors instead of silently falling back to another conve
   expect((await screen.findByRole('alert')).textContent).toContain('地址配置不可用');
   expect(screen.queryByTitle('newma看板')).toBeNull();
   expect(call).toHaveBeenCalledTimes(1);
+});
+
+it('offers address settings and the legacy view when the runtime does not confirm readiness', async () => {
+  vi.useFakeTimers();
+  const { KanbanPanel } = components();
+  const url = 'http://127.0.0.1:18989/mod-runtime/workflow-center/?host=dsh';
+  const call = vi.fn(async (method: string) => {
+    if (method === 'getKanban') return { url };
+    if (method === 'getSettings') return { kanbanUrl: '' };
+    return method === 'list' ? { rows: [] } : { lanes: {}, disposition: {} };
+  });
+  render(<KanbanPanel call={call} ctx={{}} />);
+  await act(async () => {});
+  expect(screen.getByTitle('newma看板')).toHaveProperty('hidden', true);
+  act(() => vi.advanceTimersByTime(15000));
+  expect(screen.getByRole('alert').textContent).toContain('127.0.0.1:18989');
+  fireEvent.click(screen.getByRole('button', { name: '看板设置' }));
+  await act(async () => {});
+  expect(screen.getByLabelText('统一看板地址')).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '打开旧交接看板' }));
+  await act(async () => {});
+  expect(screen.queryByTitle('newma看板')).toBeNull();
+  expect(screen.getByRole('heading', { name: /newma看板/ })).toBeTruthy();
+  expect(call.mock.calls.every(([method]) => ['getKanban', 'getSettings', 'list', 'getBoard'].includes(method))).toBe(true);
 });
 
 it('keeps an older running DSH host usable until its backend is reloaded', async () => {
@@ -170,8 +200,8 @@ it('distinguishes source read failures from uncertain writes in the host transfe
   render(<TransferList ctx={{}} call={call} />);
   expect(await screen.findByText(/读取来源未完成，尚未开始导入/)).toBeTruthy();
   expect(screen.getByText(/结果待核验，请检查宿主/)).toBeTruthy();
-  expect(screen.queryByRole('button', { name: '继续宿主对话' })).toBeNull();
-  expect(screen.getAllByRole('button', { name: '交棒回填…' }).every(button => (button as HTMLButtonElement).disabled)).toBe(true);
+  expect(screen.queryByRole('button', { name: '打开 DSH 会话' })).toBeNull();
+  expect(screen.queryByRole('button', { name: '交棒回填…' })).toBeNull();
   expect(call).toHaveBeenCalledExactlyOnceWith('getTransfers');
 });
 
@@ -180,20 +210,67 @@ it('opens a linked host session without re-importing and requires confirmation b
   const row = { id: 'transfer-1', title: '合成任务', source: 'qoder', hostSessionId: 'host-1', status: 'received' };
   let returned = false;
   const call = vi.fn(async (method: string) => {
-    if (method === 'getTransfers') return [{ ...row, returned: returned ? { target: 'qoder', sessionId: 'new-branch' } : undefined }];
+    if (method === 'getTransfers') return [{ ...row, status: returned ? 'returned' : 'received', returned: returned ? { target: 'qoder', sessionId: 'new-branch' } : undefined }];
     returned = true; return { target: 'qoder', sessionId: 'new-branch' };
   });
   const openSession = vi.fn();
   render(<TransferList ctx={{ uiWorkspace: { openSession } }} call={call} />);
-  fireEvent.click(await screen.findByRole('button', { name: '继续宿主对话' }));
+  fireEvent.click(await screen.findByRole('button', { name: '打开 DSH 会话' }));
   expect(openSession).toHaveBeenCalledExactlyOnceWith('host-1');
   fireEvent.click(screen.getByRole('button', { name: '交棒回填…' }));
   expect(call.mock.calls.every(([method]) => method === 'getTransfers')).toBe(true);
-  expect(screen.getByText('将宿主历史写为新会话，不覆盖原端记录')).toBeTruthy();
+  const card = screen.getByRole('listitem');
+  expect(within(card).getByText('将宿主历史写为新会话，不覆盖原端记录')).toBeTruthy();
+  expect((within(card).getByLabelText('回填目标') as HTMLSelectElement).value).toBe('qoder');
   fireEvent.click(screen.getByRole('button', { name: '确认回填' }));
-  expect(await screen.findByText(/已回填到 Qoder 新会话：new-branch/)).toBeTruthy();
+  expect(await screen.findByText('new-branch')).toBeTruthy();
+  expect(screen.getByText('已回填到 Qoder 新会话：')).toBeTruthy();
   expect(call).toHaveBeenCalledWith('returnTransfer', { id: 'transfer-1', target: 'qoder' });
   expect(call.mock.calls.every(([method]) => ['getTransfers', 'returnTransfer'].includes(method))).toBe(true);
+});
+
+it('sorts records by date and filters by title or source after recovering a failed read', async () => {
+  const { TransferList } = components();
+  const call = vi.fn()
+    .mockRejectedValueOnce(Error('暂时断开'))
+    .mockResolvedValue([
+      { id: 'old', source: 'codex', title: '界面草稿', status: 'returned', createdAt: '2026-11-21T05:00:00Z', returned: { target: 'codex', sessionId: 'branch-1' } },
+      { id: 'new', source: 'opencode', title: '联调记录', status: 'unconfirmed', createdAt: '2026-11-28T05:00:00Z' },
+    ]);
+  render(<TransferList ctx={{}} call={call} />);
+  expect((await screen.findByRole('alert')).textContent).toContain('暂时断开');
+  fireEvent.click(screen.getByRole('button', { name: '重新读取记录' }));
+  const cards = await screen.findAllByRole('listitem');
+  expect(within(cards[0]).getByRole('heading').textContent).toBe('联调记录');
+  const search = screen.getByRole('searchbox', { name: '搜索交接记录' });
+  fireEvent.change(search, { target: { value: 'CoDeX' } });
+  expect(screen.getByRole('listitem').textContent).toContain('界面草稿');
+  fireEvent.change(search, { target: { value: '联调' } });
+  expect(screen.getByRole('listitem').textContent).toContain('联调记录');
+  fireEvent.change(search, { target: { value: '无此记录' } });
+  expect(screen.getByRole('heading', { name: '没有匹配的记录' })).toBeTruthy();
+  fireEvent.click(screen.getByRole('button', { name: '清除搜索' }));
+  expect(screen.getAllByRole('listitem')).toHaveLength(2);
+  expect(call.mock.calls).toEqual([['getTransfers'], ['getTransfers']]);
+});
+
+it('refreshes an uncertain return once and withdraws the stale write action', async () => {
+  const { TransferList } = components();
+  const row = { id: 'transfer-1', title: '合成任务', source: 'codex', hostSessionId: 'host-1', status: 'received' };
+  const call = vi.fn()
+    .mockResolvedValueOnce([row])
+    .mockRejectedValueOnce(Error('回执未送达'))
+    .mockResolvedValueOnce([{ ...row, status: 'unconfirmed' }]);
+  render(<TransferList ctx={{}} call={call} />);
+  fireEvent.click(await screen.findByRole('button', { name: '交棒回填…' }));
+  fireEvent.click(screen.getByRole('button', { name: '取消' }));
+  expect(call).toHaveBeenCalledExactlyOnceWith('getTransfers');
+  fireEvent.click(screen.getByRole('button', { name: '交棒回填…' }));
+  fireEvent.click(screen.getByRole('button', { name: '确认回填' }));
+  expect(await screen.findByText('待核验')).toBeTruthy();
+  expect(screen.getByRole('alert').textContent).toContain('回执未送达');
+  expect(screen.queryByRole('button', { name: '交棒回填…' })).toBeNull();
+  expect(call.mock.calls).toEqual([['getTransfers'], ['returnTransfer', { id: row.id, target: 'codex' }], ['getTransfers']]);
 });
 
 it('updates an already mounted panel after saving a new address, without reloading on unrelated settings', async () => {
@@ -503,7 +580,7 @@ it.each([undefined, { id: 2, host: { home: '/synthetic' } }])(
   },
 );
 
-it('keeps an initially disconnected DSH catalog withheld through its first establishment', async () => {
+it.each([1, 2])('only accepts the first client connection when attaching while disconnected (generation %s)', async id => {
   const { apply } = components();
   const origin = 'http://127.0.0.1:18990';
   vi.spyOn(window, 'fetch').mockImplementation(async () => new Response(JSON.stringify({ ok: true, result: { url: origin } })));
@@ -524,9 +601,11 @@ it('keeps an initially disconnected DSH catalog withheld through its first estab
   };
   const dispose = apply(ctx);
   try {
-    const session = { id: 'stale', displayTitle: '旧 ready 投影', updatedAt: 1 };
-    const props = { useSessions: (select: (value: object) => unknown) => select({ phase: 'ready', ids: ['stale'], byId: { stale: session } }) };
-    render(<React.StrictMode>{renderSlot(props)}</React.StrictMode>);
+    const session = { id: 'synthetic', displayTitle: '合成会话', updatedAt: 1 };
+    const readyList = { phase: 'ready', ids: [session.id], byId: { [session.id]: session } };
+    let list = id === 1 ? { phase: 'pending', ids: [], byId: {} } : readyList;
+    const props = { useSessions: (select: (value: object) => unknown) => select(list) };
+    const view = render(<React.StrictMode>{renderSlot(props)}</React.StrictMode>);
     const iframe = await screen.findByTitle('newma看板') as HTMLIFrameElement;
     const post = vi.spyOn(iframe.contentWindow!, 'postMessage');
     const subscribe = () => window.dispatchEvent(new MessageEvent('message', {
@@ -537,18 +616,22 @@ it('keeps an initially disconnected DSH catalog withheld through its first estab
     expect(post.mock.calls.at(-1)?.[0].rows).toBeNull();
     expect(screen.getByText(/DSH 连接已断开/)).toBeTruthy();
     act(() => {
-      generation = { id: 1 };
+      generation = { id };
       listeners.forEach(listener => listener());
     });
     act(subscribe);
     expect(post.mock.calls.at(-1)?.[0].rows).toBeNull();
-    expect(screen.getByRole('button', { name: '重载 DSH 界面' })).toBeTruthy();
+    list = readyList;
+    view.rerender(<React.StrictMode>{renderSlot(props)}</React.StrictMode>);
+    act(subscribe);
+    expect(post.mock.calls.at(-1)?.[0].rows).toEqual(id === 1 ? [expect.objectContaining({ id: session.id })] : null);
+    expect(Boolean(screen.queryByRole('button', { name: '重载 DSH 界面' }))).toBe(id === 2);
     act(() => window.dispatchEvent(new MessageEvent('message', {
       origin, source: iframe.contentWindow,
       data: { protocol: 'kanban:dsh-sessions:v1', channelId: 'initially-disconnected', type: 'open-request',
-        requestId: 'stale-navigation', nativeId: session.id },
+        requestId: 'synthetic-navigation', nativeId: session.id },
     })));
-    expect(openSession).not.toHaveBeenCalled();
+    expect(openSession).toHaveBeenCalledTimes(id === 1 ? 1 : 0);
   } finally { dispose(); }
   expect(listeners.size).toBe(0);
 });
