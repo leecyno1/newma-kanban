@@ -26,9 +26,21 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.3.0"
+        "latest": "0.3.1"
       },
       "versions": [
+        {
+          "version": "0.3.1",
+          "publishTimestamp": 1795859484,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-kanban-dsh",
+            "commit": "a4e918af19be6910606657e41f29ddbe62901707"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        },
         {
           "version": "0.3.0",
           "publishTimestamp": 1795783112,
@@ -36,6 +48,48 @@
             "type": "git",
             "url": "https://github.com/leecyno1/newma-kanban-dsh",
             "commit": "8524c25d7721568a28df2487d4eed565346d3961"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-policy-dsh",
+      "title": {
+        "en": "Newma Policy Research",
+        "zh": "Newma 政策研究"
+      },
+      "description": {
+        "en": "Opens four Newma Policy Research workspaces from the DSH sidebar. Requires the separately installed local service.",
+        "zh": "从 DSH 侧栏打开四个政策研究工作区，需要先启动本机服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-policy-analysis/tree/main/hosts/dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-policy-analysis",
+        "directory": "hosts/dsh"
+      },
+      "metadata": {
+        "keywords": [
+          "dsh",
+          "dsh-plugin",
+          "policy-research"
+        ]
+      },
+      "dist-tags": {
+        "latest": "0.1.0"
+      },
+      "versions": [
+        {
+          "version": "0.1.0",
+          "publishTimestamp": 1795858982,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-policy-analysis",
+            "commit": "47bb12bc3809132f7f76739303da62107dbfdc0c",
+            "path": "hosts/dsh"
           },
           "engines": {
             "dsh": "0.2.2-rc.5"
