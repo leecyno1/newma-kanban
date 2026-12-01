@@ -96,6 +96,404 @@
           }
         }
       ]
+    },
+    {
+      "name": "newma-capital-dsh",
+      "title": {
+        "en": "Newma Capital Flows",
+        "zh": "资金研究"
+      },
+      "description": {
+        "en": "Opens ETF flows and capital research from the DSH sidebar and requires separate access to the local Newma business service.",
+        "zh": "在 DSH 侧栏打开 ETF 资金等资金研究页面，需要另行取得并运行本机 Newma 资金研究服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-capital-flow-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-capital-flow-dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.2",
+          "publishTimestamp": 1796082795,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-capital-flow-dsh",
+            "commit": "98afdf5db15d7dd072bbb5af32b5e74acd61542e"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-creator-studio-dsh",
+      "title": {
+        "en": "Newma Creator Studio",
+        "zh": "创作工作室"
+      },
+      "description": {
+        "en": "Opens the studio, production stages and brand DNA from the DSH sidebar and requires separate access to the local Newma business service.",
+        "zh": "在 DSH 侧栏打开工作台、创作阶段与品牌 DNA，需要另行取得并运行本机 Newma 创作工作室服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-creator-studio-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-creator-studio-dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.1",
+          "publishTimestamp": 1796082819,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-creator-studio-dsh",
+            "commit": "3d666e7b6b742ac411302d3c437be8bf88f38b90"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-global-dsh",
+      "title": {
+        "en": "Newma Global Intelligence",
+        "zh": "全球情报"
+      },
+      "description": {
+        "en": "Opens U.S. rates and macroeconomic observations from the DSH sidebar and requires separate access to the local Newma business service.",
+        "zh": "在 DSH 侧栏打开美国利率与宏观数据，需要另行取得并运行本机 Newma 全球情报服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-global-intelligence-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-global-intelligence-dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.1",
+          "publishTimestamp": 1796082773,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-global-intelligence-dsh",
+            "commit": "29f886f3531447e72ed64e8010b37d31e81fd15b"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-industry-research-dsh",
+      "title": {
+        "en": "Newma Industry Research",
+        "zh": "行业景气"
+      },
+      "description": {
+        "en": "Opens industry activity research from the DSH sidebar and requires separate access to the local Newma business service.",
+        "zh": "在 DSH 侧栏打开行业景气研究页，需要另行取得并运行本机 Newma 行业景气服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-industry-research-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-industry-research-dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.1",
+          "publishTimestamp": 1796082796,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-industry-research-dsh",
+            "commit": "c989d481a5cd62b64018ff577a3b9dba4b6113aa"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-market-dsh",
+      "title": {
+        "en": "Newma Market Terminal",
+        "zh": "市场终端"
+      },
+      "description": {
+        "en": "Opens the daily price timeline and market workspaces from the DSH sidebar and requires separate access to the local Newma business service.",
+        "zh": "在 DSH 侧栏打开日线时间轴等市场页面，需要另行取得并运行本机 Newma 市场终端服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-market-daily-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-market-daily-dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.2",
+          "publishTimestamp": 1796082796,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-market-daily-dsh",
+            "commit": "11081202674266909b0422fd8bd4e562db5b84a9"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-portfolio-dsh",
+      "title": {
+        "en": "Newma Portfolio and Risk",
+        "zh": "组合配置与风控"
+      },
+      "description": {
+        "en": "Opens portfolio risk, allocation and scenarios from the DSH sidebar and requires separate access to the local Newma business service.",
+        "zh": "在 DSH 侧栏打开风险总览、配置总览和情景推演，需要另行取得并运行本机 Newma 组合配置与风控服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-portfolio-center-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-portfolio-center-dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.1",
+          "publishTimestamp": 1796082818,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-portfolio-center-dsh",
+            "commit": "4d1e701856b6e44a06ef9cf19824560df724428a"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-stock-dsh",
+      "title": {
+        "en": "Newma Stock Research",
+        "zh": "股票研究"
+      },
+      "description": {
+        "en": "Opens stock screening, company profiles and strategy validation from the DSH sidebar and requires separate access to the local Newma business service.",
+        "zh": "在 DSH 侧栏打开选股、公司档案和策略验证，需要另行取得并运行本机 Newma 股票研究服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-stock-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-stock-dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.1",
+          "publishTimestamp": 1796082819,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-stock-dsh",
+            "commit": "7cad0202efc0b48b4ecbd06ff36b9242d716a21c"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-vibe-research-dsh",
+      "title": {
+        "en": "Newma Research and Macro Monitor",
+        "zh": "综合投研与宏观观察"
+      },
+      "description": {
+        "en": "Opens macro observations, industry graphs and financial reports from the DSH sidebar and requires separate access to the local Newma business service.",
+        "zh": "在 DSH 侧栏打开宏观观察、产业图谱与财报研究，需要另行取得并运行本机 Newma 综合投研服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-vibe-research-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-vibe-research-dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.1",
+          "publishTimestamp": 1796082774,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-vibe-research-dsh",
+            "commit": "782202faa6ce16f145c88efe4ffc9e8cdc61d8d9"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-trading-dsh",
+      "title": {
+        "en": "Newma Quantitative Trading Research",
+        "zh": "量化与交易研究"
+      },
+      "description": {
+        "en": "Opens backtest reports and the factor catalog from the DSH sidebar and requires separate access to the local Newma business service.",
+        "zh": "在 DSH 侧栏打开回测报告与因子目录，需要另行取得并运行本机 Newma 量化与交易研究服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/newma-vibe-trading-dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/newma-vibe-trading-dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.1",
+          "publishTimestamp": 1796082773,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-vibe-trading-dsh",
+            "commit": "d1ca069fdc8dc47c64b07ec3016734276071eed9"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-seven-cycle-dsh",
+      "title": {
+        "en": "Newma Seven Cycle Research",
+        "zh": "七周期研究"
+      },
+      "description": {
+        "en": "Checks local Seven Cycle service and web readiness from the DSH sidebar and opens four research views when the user supplies an authorized service, research inputs, and matching web bundle.",
+        "zh": "提供七周期研究侧栏和就绪诊断，用户自行准备获授权的本机服务、研究输入及配套网页后，可打开四个研究视图。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/circle/tree/main/hosts/dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/circle",
+        "directory": "hosts/dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.3",
+          "publishTimestamp": 1796083240,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/circle",
+            "commit": "6c9822705357ba05ad59dd94d6e24486170eb41d",
+            "path": "hosts/dsh"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-deepsee-dsh",
+      "title": {
+        "en": "Deepsee",
+        "zh": "深瞳"
+      },
+      "description": {
+        "en": "Open the dashboard, news, public-account feeds, and social feeds of a separately installed local Deepsee service from the DSH sidebar.",
+        "zh": "从 DSH 侧栏检查本机深瞳服务连接，打开信息总览、新闻舆情、公众号和自媒体工作区。需单独安装深瞳服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/Deepsee/tree/main/hosts/dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/Deepsee",
+        "directory": "hosts/dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.1",
+          "publishTimestamp": 1796083116,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/Deepsee",
+            "commit": "78b7e1e55abd592f6217dc1777cf119bbd92a9c4",
+            "path": "hosts/dsh"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-fund-research-dsh",
+      "title": {
+        "en": "Newma Fund Research",
+        "zh": "基金研究"
+      },
+      "description": {
+        "en": "Checks the connection to a separately installed local fund research service and opens its fund browser, peer shortlist, and comparison pages from the DSH sidebar.",
+        "zh": "从 DSH 侧栏检查本机基金研究服务的连接，打开找基金、同类候选和基金比较页面，需另行运行基金服务。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/fund-analysis/tree/main/hosts/dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/fund-analysis",
+        "directory": "hosts/dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.1",
+          "publishTimestamp": 1796082765,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/fund-analysis",
+            "commit": "17060411bf2890b111203e92ed19bba4bdd5052d",
+            "path": "hosts/dsh"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
+    },
+    {
+      "name": "newma-orchestra-dsh",
+      "title": {
+        "en": "Orchestra Investment Committee",
+        "zh": "投决会"
+      },
+      "description": {
+        "en": "Check a locally configured Orchestra investment committee and open its workspace, seat directory, and reports from the DSH sidebar.",
+        "zh": "从 DSH 侧栏检查本机已配置的 Orchestra 投决会，并打开工作台、席位名册和报告库。"
+      },
+      "author": "Newma",
+      "homepage": "https://github.com/leecyno1/one-person-hedge-fund/tree/main/hosts/dsh",
+      "repository": {
+        "url": "https://github.com/leecyno1/one-person-hedge-fund",
+        "directory": "hosts/dsh"
+      },
+      "versions": [
+        {
+          "version": "0.1.0-rc.2",
+          "publishTimestamp": 1796082866,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/one-person-hedge-fund",
+            "commit": "837528d35c07e8fc4135d7f95fcda85869acac9a",
+            "path": "hosts/dsh"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        }
+      ]
     }
   ]
 }
