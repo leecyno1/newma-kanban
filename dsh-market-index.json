@@ -354,12 +354,12 @@
       },
       "versions": [
         {
-          "version": "0.1.0-rc.1",
-          "publishTimestamp": 1796082773,
+          "version": "0.1.0-rc.2",
+          "publishTimestamp": 1796084310,
           "source": {
             "type": "git",
             "url": "https://github.com/leecyno1/newma-vibe-trading-dsh",
-            "commit": "d1ca069fdc8dc47c64b07ec3016734276071eed9"
+            "commit": "1320566a27c537783a7a60ad5150a0f150e36b82"
           },
           "engines": {
             "dsh": "0.2.2-rc.5"
