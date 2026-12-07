@@ -211,10 +211,9 @@ def test_sqlite_seek_ties_and_append(tool, tmp_path):
             values = [(json.dumps({'type': 'text', 'text': str(i)}),) for i in range(75)]
         db.executemany(insert, values)
     catalog = Catalog(tmp_path, process_reader=lambda: [])
-    catalog.card(tool, 'test', 'Synthetic', str(tmp_path), 0, db=path)
+    key = catalog.card(tool, 'test', 'Synthetic', str(tmp_path), 0, db=path)['id']
     if tool == 'codex':
         catalog.records['codex:test']['history'] = path
-    key = tool + ':test'
     latest = catalog.messages(key, limit=10)
     boundary = catalog.history_boundary(key)
     with sqlite3.connect(path) as db:

@@ -21,6 +21,8 @@ class Catalog:
 def fixture(tmp_path, tool="codex"):
     catalog = Catalog(tmp_path)
     catalog.row.update(tool=tool, id=tool + ":synthetic-original")
+    if tool == "opencode":
+        catalog.row.update(storeScope="a" * 64, id="opencode:store-" + "a" * 64 + ":synthetic-original")
     store = TaskStore(tmp_path / "tasks.sqlite3")
     store.sync([catalog.row])
     source = store.list()[0]
@@ -50,7 +52,10 @@ def test_branch_preserves_source_is_durable_and_does_not_start_gateway(tmp_path,
     assert store.get(source["id"])["revision"] == source["revision"] and not store.runs()
     assert client.post(url + "/branches", json=body).json()["id"] == branch["id"]
     assert client.get(url + "/branch-options").json()["existingTaskId"] == branch["id"]
-    assert store.branch_source(branch["id"], tmp_path, targets, tool) == catalog.row["nativeId"]
+    assert store.branch_source(branch["id"], tmp_path, targets, tool, opencode_scope=catalog.row.get("storeScope")) == catalog.row["nativeId"]
+    if tool == "opencode":
+        with pytest.raises(ValueError, match="数据库"):
+            store.branch_source(branch["id"], tmp_path, targets, tool, opencode_scope="b" * 64)
     with pytest.raises(ValueError):
         store.branch_source(branch["id"], tmp_path, targets, "claude" if tool == "codex" else "codex")
     store.close()

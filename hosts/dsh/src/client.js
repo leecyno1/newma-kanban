@@ -12,10 +12,110 @@ window.__ModuleLoader__.load({
   id: `@handoff/session-sync`,
   factory: (require) => {
     const React = require('react')
+// BEGIN shared Newma Agent panel
+// Packed inside each DSH client factory by scripts/sync-dsh-agent-panel.mjs.
+function createNewmaAgentPanel(React, slot, label, frameTitle) {
+  const h = React.createElement
+  const protocol = 'newma.page-quote.v1'
+  function ChatView(props) { return props.renderSlot('conversation.session', { view: 'chat' }) }
+
+  function Quote({ sessionId, inputActions, page, getFrameOrigin }) {
+    const pending = React.useRef(null)
+    const [note, setNote] = React.useState('')
+    React.useLayoutEffect(() => {
+      // The renderer remounts strict Session slots on identity changes.
+      function receive(event) {
+        const request = pending.current
+        if (!request || event.origin !== request.origin || event.source !== request.frame.contentWindow ||
+          event.data?.protocol !== protocol || event.data.requestId !== request.id || event.data.type !== 'result') return
+        clearTimeout(request.timer)
+        pending.current = null
+        if (!page.current?.contains(request.frame) || !request.frame.getClientRects().length || request.frame.hidden ||
+          request.frame.closest('[hidden]') || getFrameOrigin(request.frame) !== request.origin) return
+        const text = event.data.text
+        if (typeof text !== 'string' || !text.trim() || text.length > 3500) { setNote('当前页面没有可引用的已选内容。'); return }
+        setNote(inputActions.insertQuote(text) ? '已加入当前草稿，可在发送前移除。' : '当前输入框无法插入引用，请稍后重试。')
+      }
+      window.addEventListener('message', receive)
+      return () => {
+        window.removeEventListener('message', receive)
+        clearTimeout(pending.current?.timer)
+        pending.current = null
+      }
+    }, [sessionId, page, inputActions, getFrameOrigin])
+    function quote() {
+      clearTimeout(pending.current?.timer)
+      pending.current = null
+      const frame = Array.from(page.current?.querySelectorAll('iframe') || []).find(f =>
+        f.title === frameTitle && f.getClientRects().length && !f.closest('[hidden]'))
+      const origin = frame && getFrameOrigin(frame)
+      if (!origin || !frame.contentWindow) { setNote('请先打开已连接的业务页面。'); return }
+      const id = crypto.randomUUID()
+      const timer = setTimeout(() => {
+        if (pending.current?.id === id) { pending.current = null; setNote('业务页未响应，请检查连接和运行包版本。') }
+      }, 3000)
+      pending.current = { id, frame, origin, timer }
+      setNote('正在读取当前选择…')
+      frame.contentWindow.postMessage({ protocol, type: 'request', requestId: id }, origin)
+    }
+    return h('div', null, h('button', { type: 'button', onClick: quote }, '引用当前' + label + '到草稿'),
+      h('span', { role: 'status' }, note))
+  }
+  function Conversation({ sessionId, useSession, useConversation, useSessions, renderFactorySlot, inputActions, page, getFrameOrigin }) {
+    const session = useSession(s => s)
+    const conversation = useConversation(s => s)
+    const summaryBlank = useSessions(s => s.byId[sessionId]?.blank)
+    const active = conversation.activeTargets.size > 0 || (!session.blank && !session.awaitingFirstTurn) || session.running
+    const blank = !active && !session.promptAttempted
+    const hero = blank && (session.openState === 'open' || summaryBlank === true)
+    const phase = hero ? 'hero' : blank && session.openState === 'loading' ? 'settling' : 'active'
+    return h('div', { style: { height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' } },
+      h(Quote, { sessionId, inputActions, page, getFrameOrigin }),
+      h('div', { style: { flex: 1, minHeight: 0, position: 'relative' } },
+        renderFactorySlot('conversation.content', { variant: 'embedded', phase, hero }, { slots: { views: ChatView } })))
+  }
+  function Panel({ SessionProvider, renderSlot, children, getFrameOrigin }) {
+    const page = React.useRef(null)
+    const [open, setOpen] = React.useState(false)
+    return h('div', { style: { height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column', position: 'relative' } },
+      h('style', null, '@media(max-width:760px){.newma-agent-side{position:absolute!important;inset:0!important;width:100%!important;z-index:2;background:var(--dsw-alias-bg-base,Canvas)}}'),
+      h('div', null, h('button', { type: 'button', 'aria-expanded': open, onClick: () => setOpen(!open) }, open ? '收起宿主 Agent' : '打开宿主 Agent')),
+      h('div', { style: { flex: 1, minHeight: 0, display: 'flex' } },
+        h('div', { ref: page, style: { flex: 1, minWidth: 0, minHeight: 0, overflow: 'auto' } }, children),
+        open && h('aside', { className: 'newma-agent-side', 'aria-label': '宿主 Agent', style: { width: '42%', minHeight: 0, display: 'flex', flexDirection: 'column' } },
+          h('div', null, h('button', { type: 'button', onClick: () => setOpen(false) }, '返回业务页')),
+          h(SessionProvider, { empty: () => h('p', null, '请先在 DSH 选择一个会话，再返回此页面。') },
+            renderSlot(slot, { page, getFrameOrigin })))))
+  }
+  function registerBusinessTab(ctx, id, title, getFrameOrigin, renderBusiness) {
+    // The sidebar service is optional. Hosts without it retain the main panel.
+    const binding = ctx.inject?.(['sidebarRightTabs'], scope => {
+      scope.effect(() => scope.sidebarRightTabs.register({
+        id, kind: id, keepMounted: true, title: () => title,
+        guide: [{ id, title: () => title, order: 60 }],
+      }))
+      scope.slots.inject('sidebar.right.pane.tab', () => scope.slots.register({
+        name: 'sidebar.right.pane.tab', key: id,
+      }, function BusinessTab(props) {
+        const page = React.useRef(null)
+        return h('section', { ref: page, style: { height: '100%', minHeight: 0, display: 'flex', flexDirection: 'column' } },
+          h(Quote, { key: props.sessionId, sessionId: props.sessionId, page, getFrameOrigin, inputActions: props.inputActions }),
+          h('div', { style: { flex: 1, minHeight: 0, overflow: 'auto' } }, renderBusiness(props)))
+      }))
+    })
+    return binding?.dispose
+  }
+  return { Panel, Conversation, registerBusinessTab, children: { [slot]: { kind: 'single', scope: 'session' } } }
+}
+// END shared Newma Agent panel
+
 
   const ROUTE = '/handoff'
-  const METHODS = ['list', 'read', 'import', 'push', 'resume', 'getSettings', 'setSettings', 'getBoard', 'setBoard', 'writeback', 'refresh', 'getKanban', 'getTransfers', 'receiveTransfer', 'returnTransfer']
+  const METHODS = ['list', 'read', 'import', 'push', 'resume', 'getSettings', 'setSettings', 'getBoard', 'setBoard', 'writeback', 'refresh', 'getKanban', 'getTransfers', 'receiveTransfer', 'receiveScopedTransfer', 'returnTransfer', 'verifyTransfer', 'resumeTransfer']
   const PANEL_ID = 'handoff'
+  const KANBAN_RUNTIME_RELEASE = 'https://github.com/leecyno1/newma-kanban/releases/tag/newma-v0.3.0'
+  const REOPEN_AFTER_RELOAD = 'newma:dsh:reopen-after-reload'
+  const REOPEN_WINDOW_MS = 120000
   const kanbanConnections = new Set()
   const HOUR = 3600000
   const DAY = 86400000
@@ -223,7 +323,18 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
 .ho-toast{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;padding:11px 18px;border-radius:var(--dsw-radius-md,12px);corner-shape:superellipse(1.5);background:#1e293b;color:#f1f5f9;font-size:13px;box-shadow:0 8px 28px rgba(0,0,0,.32);z-index:80;animation:ho-toast-in .2s cubic-bezier(.2,.8,.2,1)}
 .ho-toast button{border:none;background:transparent;color:#7dd3fc;font-weight:500;font-size:13px;cursor:pointer;padding:2px 6px}
 .ho-toast button:hover{text-decoration:underline}
-.ho-panel-nav{padding:6px 12px}
+.ho-panel-nav{padding:5px 16px;justify-content:space-between}
+.ho-panel-nav .ho-seg{padding:0;gap:12px;background:none;border:0}
+.ho-panel-nav .ho-segbtn{height:32px;padding:0 2px;border-radius:0;box-shadow:none;border-bottom:2px solid transparent}
+.ho-panel-nav .ho-segbtn[data-on=true]{background:none;border-bottom-color:currentColor;font-weight:600}
+.ho-panel-nav .ho-btn{height:28px;padding:0 10px;border-radius:7px}
+.ho-settings{display:grid;gap:12px;flex:0 1 auto;overflow:auto;max-height:50vh;padding:14px 18px;border-bottom:1px solid var(--dsw-alias-border-l4,#ddd);color:var(--dsw-alias-label-primary,inherit);font-size:13px}
+.ho-settings label{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.ho-settings input:not([type=checkbox]),.ho-settings select{box-sizing:border-box;min-width:0;max-width:100%;min-height:30px;border:1px solid var(--dsw-alias-border-l3,#bbb);border-radius:6px;background:var(--dsw-alias-bg-layer-1,Canvas);color:inherit;padding:4px 8px;font:inherit}
+.ho-settings input[type=url]{flex:1 1 200px}
+.ho-settings input[type=number]{width:72px}
+.ho-settings small,.ho-compatibility{font-size:12px;color:var(--dsw-alias-label-secondary,inherit)}
+.ho-compatibility{margin:0;padding:8px 16px}
 .ho-panel-nav .ho-segbtn:focus-visible,.ho-transfer .ho-select:focus-visible{outline:2px solid var(--dsw-focus-ring-color,#6366f1);outline-offset:2px}
 .ho-transfer{flex:1;min-height:0;overflow:auto;background:var(--dsw-alias-bg-layer-1,#fff);padding:clamp(16px,4vw,48px) clamp(12px,4vw,32px)}
 .ho-transfer-inner{max-width:880px;margin-inline:auto}
@@ -256,6 +367,9 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
 .ho-transfer-confirm{margin-top:12px;padding-top:12px;border-top:1px solid var(--dsw-alias-border-l4,#ddd)}
 .ho-transfer-confirm p{flex:1 1 220px;margin:0}
 .ho-transfer-result{overflow-wrap:anywhere}
+.ho-transfer-command{display:grid;gap:8px;margin-top:12px;padding:12px;border-radius:var(--dsw-radius-md,12px);background:var(--dsw-alias-bg-layer-2,#f4f4f5)}
+.ho-transfer-command code{white-space:pre-wrap;overflow-wrap:anywhere;user-select:text}
+.ho-transfer-command button{justify-self:start}
 .ho-transfer-feedback{margin-bottom:12px;padding:10px 14px;border:1px solid var(--dsw-alias-border-l4,#ddd);border-radius:var(--dsw-radius-md,12px);font-size:13px}
 `
 
@@ -703,23 +817,22 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       catch (e) { setNote(`保存失败：${(e && e.message) || e}`) }
     }
     if (!s) return React.createElement('div', { style: { padding: 16, fontSize: 13, color: 'var(--dsw-alias-label-tertiary,#888)' } }, note || '读取中…')
-    const rowStyle = { display: 'flex', alignItems: 'center', gap: 8 }
-    const toggle = (key, label) => React.createElement('label', { style: rowStyle }, React.createElement('input', { type: 'checkbox', checked: s[key], onChange: e => update({ [key]: e.target.checked }) }), label)
+    const toggle = (key, label) => React.createElement('label', null, React.createElement('input', { type: 'checkbox', checked: s[key], onChange: e => update({ [key]: e.target.checked }) }), label)
     return React.createElement(
       'div',
-      { style: { padding: 16, display: 'flex', flexDirection: 'column', gap: 14, fontSize: 13, color: 'var(--dsw-alias-label-primary,#111)' } },
+      { className: 'ho-settings' },
       React.createElement('strong', { style: { fontSize: 14 } }, 'Kanban 设置'),
-      React.createElement('label', { style: { ...rowStyle, flexWrap: 'wrap' } }, '统一看板地址',
+      React.createElement('label', null, '统一看板地址',
         React.createElement('input', { type: 'url', defaultValue: s.kanbanUrl || '', placeholder: 'http://127.0.0.1:端口/mod-runtime/workflow-center/',
-          onBlur: e => { if (e.target.value !== (s.kanbanUrl || '')) void update({ kanbanUrl: e.target.value }) }, style: { flex: 1, minWidth: 220 } })),
+          onBlur: e => { if (e.target.value !== (s.kanbanUrl || '')) void update({ kanbanUrl: e.target.value }) } })),
       React.createElement('small', null, '留空时尝试本机默认地址；使用其他端口或路径时请填写完整地址。打开看板不会启动 Agent。'),
       toggle('autoHandoff', '每次对话完成自动交棒'),
-      React.createElement('label', { style: rowStyle }, '交棒目标',
-        React.createElement('select', { value: s.autoTargets, onChange: e => update({ autoTargets: e.target.value }), style: { fontSize: 12 } },
+      React.createElement('label', null, '交棒目标',
+        React.createElement('select', { value: s.autoTargets, onChange: e => update({ autoTargets: e.target.value }), },
           [['both', 'Codex + Qoder'], ['codex', '仅 Codex'], ['qoder', '仅 Qoder'], ['claude', '仅 Claude Code']].map(([v, l]) => React.createElement('option', { key: v, value: v }, l)))),
       toggle('scheduledHandoff', '定时交棒'),
-      React.createElement('label', { style: rowStyle }, '间隔（分钟）',
-        React.createElement('input', { type: 'number', min: 1, value: s.intervalMinutes, onChange: e => update({ intervalMinutes: Number(e.target.value) }), style: { width: 64, fontSize: 12 } })),
+      React.createElement('label', null, '间隔（分钟）',
+        React.createElement('input', { type: 'number', min: 1, value: s.intervalMinutes, onChange: e => update({ intervalMinutes: Number(e.target.value) }) })),
       React.createElement('span', { style: { fontSize: 12, color: 'var(--dsw-alias-label-tertiary,#888)' } }, note || '自动交棒在每轮对话正常完成后推送当前会话；定时交棒按间隔推送最近活跃会话。'),
     )
   }
@@ -752,13 +865,30 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
   const DSH_SESSIONS_PROTOCOL = 'kanban:dsh-sessions:v1'
   const DSH_SESSIONS_LIMIT = 500
   const entireSnapshot = state => state
-  const archiveIds = state => state.archivedSessionIds
+  // An explicitly pending Workspace snapshot has not classified the catalog yet.
+  const archiveIds = state => state?.phase === 'pending' ? null : state?.archivedSessionIds
   const noSnapshot = () => undefined
   const readyConnection = () => 'ready'
   const noSubscription = () => () => {}
 
+  function reloadBoardHost() {
+    try { window.sessionStorage.setItem(REOPEN_AFTER_RELOAD, String(Date.now())) } catch { /* reload still works without storage */ }
+    window.location.reload()
+  }
+
+  function restoreBoardAfterReload(ctx) {
+    try {
+      const requested = window.sessionStorage.getItem(REOPEN_AFTER_RELOAD)
+      if (requested === null) return
+      window.sessionStorage.removeItem(REOPEN_AFTER_RELOAD)
+      const age = Date.now() - Number(requested)
+      if (age >= 0 && age <= REOPEN_WINDOW_MS) ctx.layout?.selectPanel?.(PANEL_ID)
+    } catch { /* the user can always reopen the board from the sidebar */ }
+  }
+
   // Public projections do not identify their accepted generation or baseline.
   // Keep invalidation across panel mounts until the whole DSH client reloads.
+  const connectionFilterScopes = new WeakMap()
   function watchBoardConnection(source) {
     if (typeof source?.getSnapshot !== 'function' || typeof source?.subscribe !== 'function') return
     const listeners = new Set()
@@ -782,6 +912,12 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
     changed()
     return {
       getSnapshot: () => state,
+      filterScope() {
+        if (state !== 'ready') return
+        let id = connectionFilterScopes.get(source)
+        if (!id) { id = crypto.randomUUID(); connectionFilterScopes.set(source, id) }
+        return id
+      },
       subscribe: listener => { listeners.add(listener); return () => listeners.delete(listener) },
       dispose: () => { off(); listeners.clear() },
     }
@@ -789,7 +925,7 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
 
   // Use the same immutable, read-only catalog as DSH's Workspace browser.
   function boardSessionSnapshot(list, archivedIds, statuses) {
-    if (list?.phase !== 'ready' || !Array.isArray(list.ids) || !list.byId) return null
+    if (archivedIds === null || list?.phase !== 'ready' || !Array.isArray(list.ids) || !list.byId) return null
     const archived = new Set(archivedIds)
     const rows = []
     for (const id of new Set(list.ids)) {
@@ -809,7 +945,44 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       })
     }
     rows.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0) || a.id.localeCompare(b.id))
-    return { rows: rows.slice(0, DSH_SESSIONS_LIMIT), hasMore: rows.length > DSH_SESSIONS_LIMIT }
+    return { rows, recent: { rows: rows.slice(0, DSH_SESSIONS_LIMIT), hasMore: rows.length > DSH_SESSIONS_LIMIT,
+      attentionAvailable: typeof statuses?.get === 'function' && archivedIds != null } }
+  }
+
+  function boardHistoryFilter(value) {
+    if (typeof value?.query !== 'string' || value.query.length > 4096
+      || typeof value.project !== 'string' || value.project.length > 4096
+      || !['active', 'attention', 'stale', 'archive'].includes(value.view)) return
+    return { query: value.query.trim().toLocaleLowerCase(), project: value.project, view: value.view }
+  }
+
+  // Mirrors the shared board's projectPathKey in the standalone host bundle.
+  function projectPathKey(path) {
+    if (/^[A-Za-z]:[\\/]/.test(path) || path.startsWith('\\\\')) {
+      return path.replace(/[\\/]+$/, match => /^[A-Za-z]:[\\/]+$/.test(path) ? match[0] : '')
+    }
+    return path.startsWith('/') ? path.replace(/\/+$/, '') || '/' : path
+  }
+
+  function matchBoardHistory(rows, { query, project, view }) {
+    const terms = query.match(/\S+/g) || []
+    const selectedProject = projectPathKey(project)
+    const staleBefore = Date.now() - 7 * 86400000
+    return rows.filter(row => {
+      if (row.archived !== (view === 'archive') || (view === 'attention' && !row.waitingFor)
+        || (view === 'stale' && (row.running || !(row.updatedAt > 0 && row.updatedAt <= 8.64e15 && row.updatedAt < staleBefore)))) return false
+      if (selectedProject && projectPathKey(row.cwd || '未分组') !== selectedProject) return false
+      if (!query) return true
+      const name = row.cwd.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || ''
+      const text = [row.title.trim() || row.id, name, row.cwd, '本机 DSH'].join(' ').toLocaleLowerCase()
+      return terms.every(term => text.includes(term))
+    })
+  }
+
+  function historyAttentionCount(rows, filter, matched) {
+    if (filter.view === 'attention') return matched.length
+    if (filter.view === 'active') return matched.reduce((count, row) => count + Number(!!row.waitingFor), 0)
+    return matchBoardHistory(rows, { ...filter, view: 'attention' }).length
   }
 
   function KanbanPanelWithSessions({ useSessions, useWorkspaces = noSnapshot, useSessionStatus = noSnapshot, ...props }) {
@@ -823,6 +996,8 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
   /** The same board UI/connection, not an alternate Agent execution engine. */
   function KanbanPanel({ ctx, call, sessions, boardConnection }) {
     const [url, setUrl] = React.useState(null)
+    const [pluginVersion, setPluginVersion] = React.useState(null)
+    const [scopedStores, setScopedStores] = React.useState(null)
     const [error, setError] = React.useState('')
     const [mode, setMode] = React.useState('runtime')
     const [retry, setRetry] = React.useState(0)
@@ -838,7 +1013,7 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       setError('')
       const parentOrigin = window.location.protocol === 'dsh-app:' && window.location.hostname === 'app' ? 'dsh-app://app' : window.location.origin
       call('getKanban', { parentOrigin, tryDefault: true }).then(result => {
-        if (alive) { setUrl(result.url || ''); setLegacy(false) }
+        if (alive) { setPluginVersion(result.pluginVersion); setScopedStores(result.scopedStores); setUrl(result.url || ''); setLegacy(false) }
       }).catch(reason => {
         if (!alive) return
         if (reason.status === 404) { setLegacy(true); setUrl(''); return }
@@ -858,15 +1033,14 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       React.createElement('nav', { className: 'ho-toolbar ho-panel-nav', 'aria-label': 'newma 看板视图' },
         React.createElement('div', { className: 'ho-seg' },
           React.createElement('button', { className: 'ho-segbtn', onClick: () => setMode('runtime'), 'aria-pressed': mode === 'runtime', 'data-on': mode === 'runtime' }, 'newma看板'),
-          React.createElement('button', { className: 'ho-segbtn', onClick: () => setMode('handoff'), 'aria-pressed': mode === 'handoff', 'data-on': mode === 'handoff' }, '接棒 / 交棒'))),
+          React.createElement('button', { className: 'ho-segbtn', onClick: () => setMode('handoff'), 'aria-pressed': mode === 'handoff', 'data-on': mode === 'handoff' }, '接棒 / 交棒')),
+        mode === 'runtime' ? React.createElement('button', { className: 'ho-btn', onClick: () => setConfigure(value => !value), 'aria-expanded': configure }, '看板设置') : null),
       mode === 'runtime' && error ? React.createElement('div', { role: 'alert', style: { padding: 12 } }, error,
-        React.createElement('button', { onClick: () => setRetry(v => v + 1) }, '重试连接'),
-        React.createElement('button', { onClick: () => setConfigure(value => !value), 'aria-expanded': configure }, '看板设置')) : null,
+        React.createElement('button', { className: 'ho-btn', onClick: () => setRetry(v => v + 1) }, '重试连接')) : null,
       mode === 'runtime' && url === null && !error ? React.createElement('p', { role: 'status' }, '正在连接 Kanban…') : null,
       configure && mode === 'runtime' ? React.createElement(SettingsTab, { call }) : null,
       url ? React.createElement('div', { hidden: mode !== 'runtime', style: { flex: 1, minHeight: 0 } },
-        React.createElement(KanbanFrame, { key: url, url, ctx, call, sessions, boardConnection, configure,
-          onConfigure: () => setConfigure(value => !value),
+        React.createElement(KanbanFrame, { key: url, url, ctx, call, sessions, boardConnection, active: mode === 'runtime', configure, pluginVersion, scopedStores,
           onLegacy: () => { setConfigure(false); setUrl('') } })) : null,
       mode === 'handoff' ? React.createElement(TransferList, { ctx, call, onBackToBoard: () => setMode('runtime') }) : null)
   }
@@ -882,27 +1056,68 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
   }
   const transferDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short' })
 
-  function TransferRecord({ row, busy, confirming, target, onOpen, onReview, onTarget, onReturn, onCancel }) {
+  function TransferRecord({ row, busy, confirming, target, call, onVerified, onOpen, onReview, onTarget, onReturn, onCancel }) {
+    const [request, setRequest] = React.useState('')
+    const [feedback, setFeedback] = React.useState(null)
+    const [command, setCommand] = React.useState(null)
     const source = sourceOf(row.source)
     const returned = row.status !== 'unconfirmed' && row.returned?.sessionId ? row.returned : null
     const state = returned ? 'returned' : row.status
     const status = Object.hasOwn(transferStatuses, state) ? transferStatuses[state] : { label: '状态未知' }
     const created = Date.parse(row.createdAt)
+    const runRead = async (method, args, onResult) => {
+      setRequest(method)
+      setFeedback(null)
+      setCommand(null)
+      try { onResult(await call(method, { id: row.id, ...args })) }
+      catch (error) { setFeedback({ error: true, text: String(error?.message || error) }) }
+      finally { setRequest('') }
+    }
+    const check = () => runRead('verifyTransfer', {}, result => {
+      if (result.outcome === 'verified' || result.outcome === 'current') return onVerified(result)
+      setFeedback({ text: result.outcome === 'legacy'
+        ? '旧记录没有可比对的会话凭证，仍需在原工具或 DSH 手动查看。'
+        : '暂未找到可确认的会话，记录仍为待核验。可以稍后再检查。' })
+    })
+    const showCommand = side => runRead('resumeTransfer', { side }, result => {
+      if (typeof result.command !== 'string' || !result.command) throw Error('没有可用的续聊命令')
+      setCommand({ side, text: result.command })
+    })
+    const copyCommand = async () => {
+      try {
+        await navigator.clipboard.writeText(command.text)
+        setFeedback({ text: '已复制续聊命令' })
+      } catch { setFeedback({ error: true, text: '剪贴板不可用，请手动选择并复制上方命令。' }) }
+    }
     return React.createElement('li', { className: 'ho-transfer-card' },
       React.createElement('div', { className: 'ho-transfer-row' },
         React.createElement('div', { className: 'ho-transfer-record' },
           React.createElement('h3', null, row.title || '未命名会话'),
           React.createElement('div', { className: 'ho-transfer-meta' },
             React.createElement('span', { className: 'ho-srcchip', style: { '--ho-src': source.color } }, React.createElement('i', null), source.label || '未知来源'),
+            row.scope ? React.createElement('span', { title: row.scope }, '目录 ' + row.scope.slice(0, 12)) : null,
             React.createElement('span', { className: 'ho-transfer-status', 'data-tone': busy === row.id ? undefined : status.tone }, busy === row.id ? '正在回填' : status.label),
             Number.isFinite(created) ? React.createElement('time', { dateTime: new Date(created).toISOString() }, transferDate.format(created)) : null)),
         React.createElement('div', { className: 'ho-transfer-actions' },
           onOpen && row.hostSessionId ? React.createElement('button', { className: 'ho-btn', onClick: () => onOpen(row.hostSessionId) }, '打开 DSH 会话') : null,
+          row.sourceId && (WRITE_TARGETS.some(item => item.id === row.source) || row.source === 'opencode')
+            ? React.createElement('button', { className: 'ho-btn', disabled: !!request, onClick: () => showCommand('source') }, '原会话续聊命令') : null,
+          row.source === 'dsh' && onOpen && row.sourceId && row.sourceId !== row.hostSessionId
+            ? React.createElement('button', { className: 'ho-btn', onClick: () => onOpen(row.sourceId) }, '打开原会话') : null,
+          row.status === 'unconfirmed' ? React.createElement('button', { className: 'ho-btn ho-transfer-primary', disabled: !!request || !!busy, onClick: check },
+            request === 'verifyTransfer' ? '正在检查…' : '检查结果') : null,
+          returned && WRITE_TARGETS.some(item => item.id === returned.target)
+            ? React.createElement('button', { className: 'ho-btn ho-transfer-primary', disabled: !!request, onClick: () => showCommand('returned') }, '新会话续聊命令') : null,
           row.hostSessionId && row.status === 'received' && !row.returned ? React.createElement('button', {
             className: 'ho-btn', disabled: !!busy, 'aria-expanded': confirming, onClick: () => onReview(row),
           }, '交棒回填…') : null)),
       status.detail ? React.createElement('p', null, status.detail) : null,
       returned ? React.createElement('p', { className: 'ho-transfer-result' }, '已回填到 ' + sourceOf(returned.target).label + ' 新会话：', React.createElement('code', null, returned.sessionId)) : null,
+      command ? React.createElement('div', { className: 'ho-transfer-command' },
+        React.createElement('span', null, command.side === 'source' ? '在终端继续原会话' : '在终端继续回填的新会话'),
+        React.createElement('code', null, command.text),
+        React.createElement('button', { className: 'ho-btn', onClick: copyCommand }, '复制续聊命令')) : null,
+      feedback ? React.createElement('p', { role: feedback.error ? 'alert' : 'status' }, feedback.text) : null,
       confirming ? React.createElement('div', { className: 'ho-transfer-confirm', role: 'group', 'aria-label': '确认交棒回填' },
         React.createElement('p', null, '将宿主历史写为新会话，不覆盖原端记录'),
         React.createElement('select', { className: 'ho-select', 'aria-label': '回填目标', value: target, onChange: event => onTarget(event.target.value) },
@@ -916,6 +1131,7 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
     const [rows, setRows] = React.useState(null)
     const [readError, setReadError] = React.useState('')
     const [actionError, setActionError] = React.useState('')
+    const [notice, setNotice] = React.useState('')
     const [busy, setBusy] = React.useState('')
     const [confirm, setConfirm] = React.useState(null)
     const [target, setTarget] = React.useState('codex')
@@ -944,15 +1160,16 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       setConfirm(null)
       setRetry(value => value + 1)
     }
-    const refresh = () => { setActionError(''); reload() }
+    const refresh = () => { setActionError(''); setNotice(''); reload() }
     const giveBack = async () => {
       if (!confirm || writing.current) return
       writing.current = true
       setBusy(confirm)
       setActionError('')
+      setNotice('')
       setConfirm(null)
       try { await call('returnTransfer', { id: confirm, target }) }
-      catch (reason) { setActionError('回填未完成：' + String(reason?.message || reason)) }
+      catch (reason) { setActionError('未收到回填成功确认：' + String(reason?.message || reason)) }
       finally {
         reload()
         writing.current = false
@@ -970,6 +1187,11 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       setConfirm(row.id)
       setTarget(WRITE_TARGETS.some(item => item.id === row.source) ? row.source : 'codex')
     }
+    const verified = result => {
+      setActionError('')
+      setNotice(result.outcome === 'verified' ? '已查到会话，交接记录已恢复。' : '已重新读取交接状态。')
+      reload()
+    }
     const needle = query.trim().toLowerCase()
     const visible = (rows || []).filter(row => [row.title, sourceOf(row.source).label].some(value => String(value || '').toLowerCase().includes(needle)))
     return React.createElement('section', { className: 'ho-transfer', 'aria-label': '宿主接棒记录' },
@@ -980,6 +1202,7 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
             React.createElement('p', null, '在 DSH 继续接棒的对话，或将对话历史回填到目标工具的新会话。')),
           rows ? React.createElement('button', { className: 'ho-btn', disabled: !!busy, onClick: refresh }, '刷新记录') : null),
         actionError ? React.createElement('div', { className: 'ho-transfer-feedback', role: 'alert' }, actionError) : null,
+        notice ? React.createElement('div', { className: 'ho-transfer-feedback', role: 'status' }, notice) : null,
         readError ? React.createElement('div', { className: 'ho-transfer-state', role: 'alert' },
           React.createElement('h2', null, '暂时无法读取交接记录'),
           React.createElement('p', null, readError),
@@ -1000,28 +1223,34 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
           React.createElement('button', { className: 'ho-btn', onClick: () => setQuery('') }, '清除搜索')) : null,
         visible.length ? React.createElement('ul', { className: 'ho-transfer-records', 'aria-label': '交接记录' }, visible.map(row =>
           React.createElement(TransferRecord, {
-            key: row.id, row, busy, confirming: confirm === row.id, target,
+            key: row.id, row, busy, confirming: confirm === row.id, target, call, onVerified: verified,
             onOpen: typeof workspace?.openSession === 'function' ? open : null, onReview: review,
             onTarget: setTarget, onReturn: giveBack, onCancel: () => setConfirm(null),
           }))) : null))
   }
 
-  function useBoardSessionBridge(frame, url, attempt, workspace, sessions, boardConnection) {
+  function useBoardSessionBridge(frame, url, attempt, workspace, sessions, boardConnection, pluginVersion) {
     const channel = React.useRef(null)
     const currentWorkspace = React.useRef(null)
     const snapshot = React.useRef(null)
     const serializedSnapshot = React.useRef(null)
+    const scope = React.useRef(0)
     const origin = new URL(url).origin
     const invalidate = React.useCallback(() => {
       snapshot.current = null
       serializedSnapshot.current = 'null'
+      scope.current++
       const current = channel.current
       if (current) {
         // Retain the subscription and request IDs while detaching old navigation.
-        channel.current = { ...current, opening: false }
+        channel.current = { ...current, opening: false, history: null }
         current.send({ type: 'snapshot', rows: null })
       }
     }, [])
+    const publish = React.useCallback((current, recent) => {
+      current.send({ type: 'snapshot', rows: recent?.rows ?? null, ...(recent ? { hasMore: recent.hasMore } : {}),
+        ...(recent && current.supportsHistory ? { historyScope: String(scope.current), filterScope: boardConnection?.filterScope?.(), attentionSummary: true, attentionAvailable: recent.attentionAvailable, pluginVersion } : {}) })
+    }, [boardConnection, pluginVersion])
     React.useLayoutEffect(() => {
       channel.current = null
       const receive = async event => {
@@ -1033,17 +1262,50 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
         const send = payload => target.postMessage({ protocol: DSH_SESSIONS_PROTOCOL, channelId: message.channelId, ...payload }, origin)
         if (message.type === 'subscribe') {
           if (channel.current?.id !== message.channelId || channel.current.target !== target) {
-            channel.current = { id: message.channelId, target, send, opening: false, openRequestIds: new Set() }
+            channel.current = { id: message.channelId, target, send, opening: false, openRequestIds: new Set(),
+              supportsHistory: message.history === true, history: null }
           }
           const available = !boardConnection || boardConnection.getSnapshot() === 'ready'
-          send({ type: 'snapshot', rows: null, ...(available ? snapshot.current : null) })
+          publish(channel.current, available ? snapshot.current?.recent : null)
           return
         }
 
         const current = channel.current
+        if (!current || current.target !== target || current.id !== message.channelId
+          || typeof message.requestId !== 'string' || !message.requestId || message.requestId.length > 100) return
+        if (current.supportsHistory && message.scope !== String(scope.current)) return
+        const available = !boardConnection || boardConnection.getSnapshot() === 'ready'
+        if (message.type === 'history-cancel' && current.history?.id === message.requestId) {
+          current.history = null
+          return
+        }
+        if (message.type === 'history-request' && current.supportsHistory && available && snapshot.current?.recent.hasMore) {
+          const { requestId, queryId, cursor } = message
+          let history = current.history
+          if (cursor === undefined) {
+            const filter = boardHistoryFilter(message.filter)
+            if (!filter || queryId !== requestId || history?.id === queryId) return
+            const matched = matchBoardHistory(snapshot.current.rows, filter)
+            history = current.history = { id: queryId, filter, matched, attentionCount: historyAttentionCount(snapshot.current.rows, filter, matched),
+              end: 0, exposed: new Set() }
+          } else {
+            if (!history || history.id !== queryId || typeof cursor !== 'string') return
+            if (cursor === history.lastPage?.cursor) {
+              send({ type: 'history-page', scope: message.scope, requestId, attentionCount: history.attentionCount, rows: history.lastPage.rows, nextCursor: history.cursor })
+              return
+            }
+            if (cursor !== history.cursor) return
+          }
+          const rows = history.matched.slice(history.end, history.end + DSH_SESSIONS_LIMIT)
+          for (const row of rows) history.exposed.add(row.id)
+          history.end += rows.length
+          history.cursor = history.end < history.matched.length ? String(history.end) : undefined
+          if (cursor !== undefined) history.lastPage = { cursor, rows }
+          send({ type: 'history-page', scope: message.scope, requestId, attentionCount: history.attentionCount, rows, nextCursor: history.cursor })
+          return
+        }
         const workspace = currentWorkspace.current
-        if (message.type !== 'open-request' || !current || current.target !== target || current.id !== message.channelId
-          || typeof message.requestId !== 'string' || !message.requestId || message.requestId.length > 100
+        if (message.type !== 'open-request'
           || typeof message.nativeId !== 'string' || typeof workspace?.openSession !== 'function') return
         const { requestId, nativeId } = message
         if (current.openRequestIds.has(requestId)) return
@@ -1054,8 +1316,11 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
           }
         }
         if (current.opening) { result('busy'); return }
-        if ((boardConnection && boardConnection.getSnapshot() !== 'ready')
-          || !snapshot.current?.rows.some(row => row.id === nativeId)) { result('unavailable'); return }
+        const history = current.history
+        if (!available || !(snapshot.current?.recent.rows.some(row => row.id === nativeId)
+          || (history?.id === message.queryId && history?.exposed.has(nativeId)))) {
+          result('unavailable'); return
+        }
         current.openRequestIds.add(requestId)
         current.opening = true
         try {
@@ -1066,7 +1331,7 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       }
       window.addEventListener('message', receive)
       return () => { channel.current = null; window.removeEventListener('message', receive) }
-    }, [frame, url, attempt, origin, boardConnection])
+    }, [frame, url, attempt, origin, boardConnection, publish])
 
     React.useLayoutEffect(() => {
       if (!boardConnection) return
@@ -1080,54 +1345,97 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       const workspaceChanged = currentWorkspace.current && currentWorkspace.current !== workspace
       currentWorkspace.current = workspace
       const available = !boardConnection || boardConnection.getSnapshot() === 'ready'
-      const next = available && typeof workspace?.openSession === 'function' ? sessions ?? null : null
-      const serialized = JSON.stringify(next)
-      if (!workspaceChanged && serializedSnapshot.current === serialized) return
-      if (!next || workspaceChanged) invalidate()
+      const next = available && typeof workspace?.openSession === 'function' && sessions
+        ? sessions.recent ? sessions : { rows: sessions.rows, recent: sessions } : null
+      const serialized = JSON.stringify(next?.recent ?? null)
+      if (workspaceChanged || (!next && snapshot.current)) invalidate()
+      const recentChanged = serializedSnapshot.current !== serialized
       serializedSnapshot.current = serialized
       snapshot.current = next
-      if (next) channel.current?.send({ type: 'snapshot', ...next })
-    }, [sessions, workspace, boardConnection, invalidate])
-    return () => { channel.current = null }
+      const current = channel.current
+      if (!next || !current) return
+      if (recentChanged) publish(current, next.recent)
+      const history = current.history
+      if (!history) return
+      const matched = matchBoardHistory(next.rows, history.filter)
+      const attentionCount = historyAttentionCount(next.rows, history.filter, matched)
+      if (!next.recent.hasMore || (matched.length > history.end) !== !!history.cursor
+        || JSON.stringify(matched.slice(0, history.end)) !== JSON.stringify(history.matched.slice(0, history.end))) {
+        current.history = null
+        if (next.recent.hasMore) current.send({ type: 'history-invalidated', scope: String(scope.current), queryId: history.id })
+      } else {
+        history.matched = matched
+        if (history.attentionCount !== attentionCount) {
+          history.attentionCount = attentionCount
+          current.send({ type: 'history-attention', scope: String(scope.current), queryId: history.id, attentionCount })
+        }
+      }
+    }, [sessions, workspace, boardConnection, invalidate, publish])
+    return () => { channel.current = null; scope.current++ }
   }
 
-  function KanbanFrame({ url, ctx, call, sessions, boardConnection, configure, onConfigure, onLegacy }) {
+  function KanbanFrame({ url, ctx, call, sessions, boardConnection, active = true, configure, pluginVersion, scopedStores, onLegacy }) {
     const frame = React.useRef(null)
     const [ready, setReady] = React.useState(false)
+    const [boardInfo, setBoardInfo] = React.useState(null)
     const [timedOut, setTimedOut] = React.useState(false)
     const [attempt, setAttempt] = React.useState(0)
     const [request, setRequest] = React.useState(null)
-    const [handoffBusy, setHandoffBusy] = React.useState(false)
+    const handoffBusy = request?.started === true
     const [handoffError, setHandoffError] = React.useState('')
     const requested = React.useRef(null)
+    const handoffSubscribed = React.useRef(false)
     const connectionState = React.useSyncExternalStore(boardConnection?.subscribe ?? noSubscription, boardConnection?.getSnapshot ?? readyConnection)
-    const resetSessionBridge = useBoardSessionBridge(frame, url, attempt, ctx?.uiWorkspace, sessions, boardConnection)
+    const resetSessionBridge = useBoardSessionBridge(frame, url, attempt, ctx?.uiWorkspace, sessions, boardConnection, pluginVersion)
     const origin = new URL(url).origin
     const send = message => frame.current && frame.current.contentWindow && frame.current.contentWindow.postMessage({ protocol: 'kanban:handoff:v1', ...message }, origin)
     const appearance = () => frame.current && frame.current.contentWindow && frame.current.contentWindow.postMessage({
       protocol: 'kanban:host:v1', type: 'appearance',
       theme: document.body.hasAttribute('data-ds-dark-theme') ? 'dark' : 'light',
     }, origin)
+    React.useLayoutEffect(() => {
+      const handoffFrame = frame.current
+      const receive = event => {
+        if (event.source !== frame.current?.contentWindow || event.origin !== origin || event.data?.protocol !== 'kanban:handoff:v1') return
+        const message = event.data
+        const connected = active && (!boardConnection || boardConnection.getSnapshot() === 'ready')
+        if (message.type === 'probe') {
+          handoffSubscribed.current = true
+          send({ type: 'capabilities', import: connected && !!call && !!ctx?.uiWorkspace, scopedStores })
+        }
+        else if (message.type === 'withdraw' && requested.current && requested.current.requestId === message.requestId) {
+          requested.current = null
+          setRequest(null)
+        } else if (((message.type === 'import-request' && message.scope === undefined) ||
+          (message.type === 'scoped-import-request' && ['codex', 'opencode'].includes(message.source) &&
+            typeof message.scope === 'string' && Array.isArray(scopedStores?.[message.source]) && scopedStores[message.source].includes(message.scope))) && connected && call && ctx?.uiWorkspace
+          && SOURCES.some(source => source.id === message.source) && typeof message.nativeId === 'string' && message.nativeId.length > 0 && message.nativeId.length <= 256
+          && typeof message.requestId === 'string' && message.requestId.length > 0 && message.requestId.length <= 100) {
+          if (requested.current) {
+            if (requested.current.requestId !== message.requestId) send({ type: 'result', requestId: message.requestId, status: 'busy' })
+            return
+          }
+          requested.current = { requestId: message.requestId, source: message.source, id: message.nativeId, ...(message.scope ? { scope: message.scope } : {}), title: String(message.title || message.nativeId).slice(0, 160) }
+          setRequest(requested.current); setHandoffError('')
+        }
+      }
+      window.addEventListener('message', receive)
+      return () => {
+        window.removeEventListener('message', receive)
+        if (frame.current === handoffFrame && requested.current) {
+          send({ type: 'result', requestId: requested.current.requestId, status: requested.current.started ? 'unconfirmed' : 'cancelled' })
+        }
+        requested.current = null
+        setRequest(null); setHandoffError('')
+      }
+    }, [url, attempt, active, scopedStores, boardConnection, call, ctx])
     React.useEffect(() => {
       setReady(false); setTimedOut(false)
       const receive = event => {
         if (event.source === (frame.current && frame.current.contentWindow) && event.origin === origin
-          && event.data && event.data.protocol === 'kanban:handoff:v1') {
-          const message = event.data
-          if (message.type === 'probe') send({ type: 'capabilities', import: !!call && !!ctx?.uiWorkspace })
-          else if (message.type === 'import-request' && call && ctx?.uiWorkspace
-            && SOURCES.some(source => source.id === message.source) && typeof message.nativeId === 'string' && message.nativeId.length > 0 && message.nativeId.length <= 256
-            && typeof message.requestId === 'string' && message.requestId.length > 0 && message.requestId.length <= 100) {
-            if (requested.current) {
-              if (requested.current.requestId !== message.requestId) send({ type: 'result', requestId: message.requestId, status: 'busy' })
-              return
-            }
-            requested.current = { requestId: message.requestId, source: message.source, id: message.nativeId, title: String(message.title || message.nativeId).slice(0, 160) }
-            setRequest(requested.current); setHandoffError('')
-          }
-        }
-        if (event.source === (frame.current && frame.current.contentWindow) && event.origin === origin
           && event.data && event.data.protocol === 'kanban:host:v1' && event.data.type === 'ready' && event.data.host === 'dsh') {
+          const info = event.data.board
+          setBoardInfo(info && typeof info.version === 'string' ? { version: info.version.slice(0, 64), summary: info.attentionSummary === true } : null)
           clearTimeout(timer); setReady(true); setTimedOut(false); appearance()
         }
       }
@@ -1135,17 +1443,29 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       const observer = new MutationObserver(appearance)
       observer.observe(document.body, { attributes: true, attributeFilter: ['data-ds-dark-theme'] })
       const timer = setTimeout(() => setTimedOut(true), 15000)
-      return () => { clearTimeout(timer); observer.disconnect(); window.removeEventListener('message', receive); requested.current = null; setRequest(null) }
+      return () => { clearTimeout(timer); observer.disconnect(); window.removeEventListener('message', receive) }
     }, [url, attempt])
     const finish = status => {
       if (requested.current) send({ type: 'result', requestId: requested.current.requestId, status })
       requested.current = null; setRequest(null)
     }
+    React.useEffect(() => {
+      const changed = () => {
+        const connected = active && (!boardConnection || boardConnection.getSnapshot() === 'ready')
+        if (handoffSubscribed.current) send({ type: 'capabilities', import: connected && !!call && !!ctx?.uiWorkspace, scopedStores })
+        if (!connected && requested.current) finish(requested.current.started ? 'unconfirmed' : 'cancelled')
+      }
+      changed()
+      return boardConnection?.subscribe(changed)
+    }, [active, boardConnection, origin, scopedStores, call, ctx])
     const receiveTransfer = async () => {
-      if (!requested.current || handoffBusy) return
-      const current = requested.current; setHandoffBusy(true); setHandoffError('')
+      if (!active || !request || request !== requested.current || request.started || (boardConnection && boardConnection.getSnapshot() !== 'ready')) return
+      const { requestId, ...args } = request
+      const current = { ...request, started: true }
+      requested.current = current
+      setRequest(current); setHandoffError('')
       try {
-        const result = await call('receiveTransfer', { source: current.source, id: current.id, title: current.title })
+        const result = await call(current.scope ? 'receiveScopedTransfer' : 'receiveTransfer', args)
         if (requested.current !== current) return
         try { await ctx.uiWorkspace.openSession(result.hostSessionId) }
         catch (reason) {
@@ -1161,25 +1481,37 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
           setHandoffError(String(reason.message || reason))
           finish(reason?.code === 'handoff-source-read-failed' ? 'source-failed' : 'unconfirmed')
         }
-      } finally { setHandoffBusy(false) }
+      }
     }
     return React.createElement('div', { style: { height: '100%', display: 'flex', flexDirection: 'column' } },
       request ? React.createElement('div', { className: 'ho-dctrl', role: 'group', 'aria-label': '确认宿主接棒' },
-        React.createElement('span', null, '接棒「' + request.title + '」到 DSH？导入历史，不自动发消息'),
+        React.createElement('span', null, '接棒「' + request.title + '」' + (request.scope ? '（目录 ' + request.scope.slice(0, 12) + '）' : '') + '到 DSH？导入历史，不自动发消息'),
         React.createElement('button', { className: 'ho-btn', disabled: handoffBusy, onClick: receiveTransfer }, handoffBusy ? '正在接棒…' : '确认接棒到 DSH'),
         React.createElement('button', { className: 'ho-btn', disabled: handoffBusy, onClick: () => finish('cancelled') }, '取消')) : null,
       handoffError ? React.createElement('div', { role: 'alert', style: { padding: 8 } }, handoffError) : null,
       connectionState !== 'ready' ? React.createElement('div', { role: 'status', style: { padding: '6px 12px', fontSize: 12 } },
         connectionState === 'disconnected' ? 'DSH 连接已断开，等待重新连接。会话列表与审批已撤下。'
           : 'DSH 连接已更新，会话列表等待新基线核验。请重载 DSH 界面后查看。',
-        connectionState === 'reload-required' ? React.createElement('button', { onClick: () => window.location.reload() }, '重载 DSH 界面') : null) : null,
+        connectionState === 'reload-required' ? React.createElement('button', { onClick: reloadBoardHost }, '重载 DSH 界面') : null) : null,
+      ready && configure ? React.createElement('p', { className: 'ho-compatibility' },
+          '插件 ' + (pluginVersion || '版本未报告') + ' · 看板组件 ' + (boardInfo?.version || '版本未报告') + ' · ' +
+          (!boardInfo?.summary ? '请升级本机看板以使用完整目录待办计数。'
+            : connectionState !== 'ready' || !sessions || typeof ctx?.uiWorkspace?.openSession !== 'function'
+              ? '等待读取 DSH 会话目录。' : sessions.recent?.attentionAvailable === false ? '宿主尚未提供审批或归档状态，待办数待核验。' : '已支持完整历史和待办计数。')) : null,
       !ready ? React.createElement('div', { role: timedOut ? 'alert' : 'status', style: { padding: '6px 12px', fontSize: 12 } },
-        timedOut ? `尚未确认 ${new URL(url).host} 的看板就绪。请先启动 Newma Kanban 本机服务；服务已运行时检查端口、路径和版本。` : '正在加载统一看板…',
+        timedOut ? `尚未确认 ${new URL(url).host} 的看板就绪。首次使用请下载本机看板并按发行说明启动。已有服务时，在看板设置中核对连接地址。` : '正在加载统一看板…',
+        timedOut ? React.createElement('a', { className: 'ho-btn', href: KANBAN_RUNTIME_RELEASE, target: '_blank', rel: 'noopener noreferrer' }, '下载本机看板与安装说明') : null,
         timedOut ? React.createElement('button', { onClick: () => setAttempt(v => v + 1) }, '重新加载') : null,
-        timedOut && onConfigure ? React.createElement('button', { onClick: onConfigure, 'aria-expanded': configure }, '看板设置') : null,
         timedOut && onLegacy ? React.createElement('button', { onClick: onLegacy }, '打开旧交接看板') : null) : null,
       React.createElement('iframe', { key: url + ':' + attempt, ref: frame, src: url, title: 'newma看板', hidden: !ready,
-        onLoad: () => { resetSessionBridge(); frame.current.contentWindow.postMessage({ protocol: 'kanban:host:v1', type: 'probe' }, origin); appearance() },
+        allow: "clipboard-write 'src'",
+        onLoad: () => {
+          requested.current = null
+          setRequest(null); setHandoffError('')
+          resetSessionBridge()
+          frame.current.contentWindow.postMessage({ protocol: 'kanban:host:v1', type: 'probe' }, origin)
+          appearance()
+        },
         style: { width: '100%', flex: 1, minHeight: 0, border: 0 } }))
   }
 
@@ -1206,15 +1538,29 @@ body[data-ds-dark-theme] .ho-stackbadge{color:#0f172a}
       ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 15, label: 'newma看板' }, props => React.createElement(Logo, { size: (props && props.size) || 16 })))
     if (typeof offNav === 'function') disposers.push(offNav)
     // 主内容区 keyed 面板页
-    const offMain = ctx.slots.inject('main', () =>
-      ctx.slots.register({ name: 'main', key: PANEL_ID }, props => {
-        const useSessions = props?.useSessions
-        const useWorkspaces = typeof props?.useWorkspaces === 'function' ? props.useWorkspaces : undefined
-        const useSessionStatus = typeof props?.useSessionStatus === 'function' ? props.useSessionStatus : undefined
-        return typeof useSessions === 'function'
-          ? React.createElement(KanbanPanelWithSessions, { key: `${!!useWorkspaces}:${!!useSessionStatus}`, ctx, call, useSessions, useWorkspaces, useSessionStatus, boardConnection })
-          : React.createElement(KanbanPanel, { ctx, call, boardConnection })
-      }))
+    const slot = 'handoff.agent.conversation'
+    const agent = createNewmaAgentPanel(React, slot, '任务', 'newma看板')
+    const frameOrigin = frame => {
+      const url = new URL(frame.src)
+      return url.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname) &&
+        url.searchParams.get('host') === 'dsh' ? url.origin : null
+    }
+    const offConversation = ctx.slots.inject(slot, () => ctx.slots.register({ name: slot }, agent.Conversation))
+    if (typeof offConversation === 'function') disposers.push(offConversation)
+    function renderBoard(props) {
+      const useSessions = props?.useSessions
+      const useWorkspaces = typeof props?.useWorkspaces === 'function' ? props.useWorkspaces : undefined
+      const useSessionStatus = typeof props?.useSessionStatus === 'function' ? props.useSessionStatus : undefined
+      return typeof useSessions === 'function'
+        ? React.createElement(KanbanPanelWithSessions, { key: `${!!useWorkspaces}:${!!useSessionStatus}`, ctx, call, useSessions, useWorkspaces, useSessionStatus, boardConnection })
+        : React.createElement(KanbanPanel, { ctx, call, boardConnection })
+    }
+    disposers.push(agent.registerBusinessTab(ctx, 'newma-task-board', 'newma看板', frameOrigin, renderBoard))
+    const offMain = ctx.slots.inject('main', () => {
+      ctx.slots.register({ name: 'main', key: PANEL_ID, children: agent.children }, props =>
+        React.createElement(agent.Panel, { ...props, getFrameOrigin: frameOrigin }, renderBoard(props)))
+      restoreBoardAfterReload(ctx)
+    })
     if (typeof offMain === 'function') disposers.push(offMain)
     // Plugins 设置区分页
     const offSettings = ctx.slots.inject('settings.plugins.tab', () =>

@@ -14,6 +14,9 @@ LANES = {"todo", "incomplete", "running", "review", "done"}
 ACTIONS = {"archive", "trash", "restore", "todo", "incomplete", "review", "done"}
 ACTIVE_RUNS = {"submitting", "queued", "running"}
 BLOCKED_RUNS = ACTIVE_RUNS | {"unconfirmed"}
+TERMINAL_TURNS = {"completed", "failed", "interrupted"}
+CONFIRMED_REPLIES = {"completed", "delivered", "cancelled"}
+_WORK_UNSPECIFIED = object()
 
 
 def file_restore_blocked(run):
@@ -31,9 +34,42 @@ def now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def project_path_key(value):
+    drive = len(value) >= 3 and value[0].isascii() and value[0].isalpha() and value[1] == ":" and value[2] in "/\\"
+    if drive or value.startswith("\\\\"):
+        trimmed = value.rstrip("/\\")
+        return value[:3] if drive and len(trimmed) == 2 else trimmed
+    return (value.rstrip("/") or "/") if value.startswith("/") else value
+
+
 def running(session):
     return bool(session and (session.get("status") == "running"
                              or (session.get("lastReply") or {}).get("status") == "running"))
+
+
+def reply_turn_settled(session, reply):
+    return bool(reply.get("turnId") and reply["turnId"] == session.get("lastTurnId")
+                and session.get("lastTurnStatus") in TERMINAL_TURNS)
+
+
+def source_completion_block(task, session):
+    if not session:
+        return ""
+    if session.get("waitingFor"):
+        return "原会话仍在等待审批或回答"
+    reply = session.get("lastReply") or {}
+    if reply.get("status") == "unconfirmed":
+        return "投递结果待核验"
+    if (session.get("status") == "queued" or session.get("lastTurnStatus") == "inProgress"
+            or (session.get("status") == "unknown" and session.get("lastActivityAt")
+                and (task.get("lane") == "running" or session.get("tool") == "qoder" and (task.get("qoderRunObserved") or reply.get("id"))))
+            or (session.get("status") == "unknown" and any(session.get(key)
+                for key in ("active", "ownerDetected", "ownerUnverified")))):
+        return "原会话执行状态待核验"
+    if (reply.get("status") == "delivered" and not (reply.get("id") and task.get("settledReplyId") == reply["id"])
+            and not reply_turn_settled(session, reply)):
+        return "已投递，尚未核验本轮结束"
+    return ""
 
 
 def managed(task):
@@ -45,8 +81,8 @@ def initial_lane(session):
         return "running"
     if (session.get("lastReply") or {}).get("status") == "cancelled" or session.get("lastTurnStatus") == "interrupted":
         return "incomplete"
-    return "review" if (session.get("status") in ("attention", "unknown")
-                         or session.get("lastTurnStatus") in ("completed", "failed")
+    return "review" if (session.get("waitingFor") or session.get("status") == "attention"
+                         or (session.get("lastTurnStatus") in ("completed", "failed") and session.get("tool") != "qoder")
                          or (session.get("lastReply") or {}).get("status") in ("completed", "unconfirmed", "delivered")) else "incomplete"
 
 
@@ -129,9 +165,13 @@ class TaskStore:
                     # After explicit adoption the native history remains readable,
                     # but board runs, not later scans, own progress and model state.
                     continue
+                old = dict(task) if task else None
                 stamp = now()
-                reply_id = (session.get("lastReply") or {}).get("id")
+                reply = session.get("lastReply") or {}
+                reply_id, reply_status = reply.get("id"), reply.get("status")
                 turn_id = session.get("lastTurnId")
+                qoder = session["tool"] == "qoder"
+                settled_reply_id = reply_id if reply_status == "delivered" and reply_turn_settled(session, reply) else None
                 if not task:
                     task = dict(id=str(uuid.uuid4()), sessionId=sid, title=session["title"],
                                 description="", project=session.get("projectName", ""), tool=session["tool"],
@@ -139,32 +179,70 @@ class TaskStore:
                                 disposition="active", previousDisposition="active", source="session",
                                 createdAt=stamp, updatedAt=stamp, revision=1, observedReplyId=reply_id, observedTurnId=turn_id)
                 else:
-                    old = dict(task)
                     task.update(title=session["title"], project=session.get("projectName", ""),
                                 tool=session["tool"], model=session.get("model", ""))
+                    new_reply = reply_id and "observedReplyId" in task and reply_id != task["observedReplyId"]
+                    silent_qoder_turn = (qoder and task["lane"] == "running" and session.get("status") == "unknown"
+                                         and session.get("lastActivityAt") and not session.get("waitingFor"))
                     if running(session):
                         # A new real execution reopens work; ordinary messages do not.
                         task.update(lane="running", manualLane=False)
-                    elif "observedReplyId" in task and reply_id and reply_id != task["observedReplyId"]:
+                    elif (new_reply and not silent_qoder_turn and reply_status != "reviewed"
+                          and (task["lane"] != "done" or reply_status in CONFIRMED_REPLIES)):
                         # A short run may finish between two scans. Its new
                         # receipt is execution evidence even if running was missed.
                         task.update(lane=initial_lane(session), manualLane=False)
                     elif ("observedTurnId" in task and turn_id and turn_id != task["observedTurnId"]
-                          and session.get("lastTurnStatus") in {"completed", "failed", "interrupted"}):
-                        # Native TUI turns can finish between board scans too.
-                        task.update(lane=initial_lane(session), manualLane=False)
+                          and (not qoder or task.get("qoderResultBaseline"))
+                          and (session.get("lastTurnStatus") in TERMINAL_TURNS or session.get("waitingFor"))):
+                        # A new native turn can finish or start waiting for input between scans.
+                        task.update(lane="review" if qoder and session.get("lastTurnStatus") == "completed"
+                                    else initial_lane(session), manualLane=False)
                     elif (not task["manualLane"] and task["lane"] == "review" and session.get("status") == "idle"
                           and turn_id and turn_id == task.get("observedTurnId")
                           and session.get("lastTurnStatus") == "interrupted"):
                         # An approval-waiting turn can be interrupted without
                         # ever returning to the running lane first.
                         task["lane"] = "incomplete"
-                    elif not task["manualLane"] and (session.get("status") == "attention" or task["lane"] == "running"):
-                        interrupted = (session.get("lastReply") or {}).get("status") == "cancelled" or session.get("lastTurnStatus") == "interrupted"
-                        task["lane"] = "incomplete" if interrupted else "review"
+                    elif (not task["manualLane"] and task["lane"] == "incomplete"
+                          and session.get("lastTurnStatus") in ("completed", "failed") and not qoder):
+                        task["lane"] = initial_lane(session)
+                    elif (not task["manualLane"] and task["lane"] == "review" and session.get("status") == "unknown"
+                          and not (task.get("observedRunReturn") or task.get("observedTurnId") or task.get("observedReplyId") or task.get("currentRun"))
+                          and initial_lane(session) == "incomplete"):
+                        # Older imports put unidentified history in review automatically.
+                        task["lane"] = "incomplete"
+                    elif not task["manualLane"] and (session.get("waitingFor") or session.get("status") == "attention"
+                                                     or task["lane"] == "running"):
+                        lane = initial_lane(session)
+                        interrupted = reply_status == "cancelled" or session.get("lastTurnStatus") == "interrupted"
+                        if silent_qoder_turn:
+                            # The unchanged receipt may describe the previous native turn.
+                            lane = "running"
+                        elif task["lane"] == "running" and session.get("status") == "idle" and not interrupted:
+                            lane = "review"
+                            task["observedRunReturn"] = True
+                        task["lane"] = lane
+                if task["lane"] != "review" or (old and old.get("observedTurnId") != turn_id and turn_id):
+                    task.pop("observedRunReturn", None)
+                if qoder:
+                    if session.get("status") == "running":
+                        task["qoderRunObserved"] = True
+                    elif session.get("lastTurnStatus") in TERMINAL_TURNS:
+                        task.pop("qoderRunObserved", None)
+                # Keep the accepted card's baseline when an older unresolved
+                # receipt takes priority or a new turn is not verified yet.
+                if reply_id and (task["lane"] != "done" or reply_status in CONFIRMED_REPLIES):
                     task["observedReplyId"] = reply_id
-                    if turn_id:
-                        task["observedTurnId"] = turn_id
+                task.setdefault("observedReplyId", None)
+                if settled_reply_id:
+                    task["settledReplyId"] = settled_reply_id
+                if turn_id and (task["lane"] != "done" or session.get("lastTurnStatus") in TERMINAL_TURNS):
+                    task["observedTurnId"] = turn_id
+                if qoder and (old is None or turn_id or task["lane"] != "done"):
+                    # An old accepted card needs an identified baseline before it can reopen on a new result.
+                    task["qoderResultBaseline"] = True
+                if old is not None:
                     if old != task:
                         task.update(revision=task["revision"] + 1, updatedAt=stamp)
                     else:
@@ -173,6 +251,8 @@ class TaskStore:
 
     def list(self, sessions=(), *, view="active", query="", tool="", project=""):
         by_id = {s["id"]: s for s in sessions}
+        terms = query.lower().split()
+        selected_project = project_path_key(project)
         with self.lock:
             rows = []
             for task in self._all():
@@ -183,10 +263,18 @@ class TaskStore:
                     row['title'] = display_title(row['title'], fallback=f"{row['project']} · 未命名任务")
                 if view != "all" and row["disposition"] != view:
                     continue
-                if tool and row["tool"] != tool or project and row["project"] != project:
+                source = session or {}
+                cwd = source.get("cwd") or ""
+                if tool and row["tool"] != tool:
                     continue
-                if query.lower() not in (row["title"] + " " + row["description"] + " " + row["project"]).lower():
+                if project and row["project"] != project and project_path_key(cwd or row["project"] or "未分组") != selected_project:
                     continue
+                if terms:
+                    preview = row["description"] or ((row.get("currentRun") or {}).get("request") or {}).get("text") or source.get("preview") or ""
+                    text = " ".join((row["title"], row["description"], row["project"], cwd, row["tool"],
+                                     preview[:400], source.get("statusReason") or "")).lower()
+                    if not all(term in text for term in terms):
+                        continue
                 rows.append(row)
             return sorted(rows, key=lambda r: r["session"].get("updatedAt") or r["updatedAt"]
                           if r["session"] else r["updatedAt"], reverse=True)
@@ -221,7 +309,48 @@ class TaskStore:
             self._save(task)
             return task
 
-    def apply(self, targets, action, sessions=(), *, process_error=False):
+    def set_priority(self, task_id, revision, priority, *, priority_revision=None, expected_work=_WORK_UNSPECIFIED):
+        """Save a board assessment without touching progress or source activity."""
+        with self.lock, self.db:
+            row = self.db.execute("SELECT payload FROM board_tasks WHERE id=?", (task_id,)).fetchone()
+            if not row:
+                raise ValueError("任务已变化，请刷新后重新评估")
+            task = json.loads(row["payload"])
+            current_priority_revision = task.get("priorityRevision", 0)
+            if priority_revision is None:
+                if task["revision"] != revision:
+                    raise ValueError("任务已变化，请刷新后重新评估")
+            elif current_priority_revision != priority_revision:
+                raise ValueError("优先级已被更新，请核对最新评估")
+            run_id = (task.get("currentRun") or {}).get("id")
+            turn_id = task.get("observedTurnId")
+            current_work = f"run:{run_id}" if run_id else f"turn:{turn_id}" if turn_id else None
+            before_first = task.get("priorityReviewedWork") == "before-first-run" and not task.get("firstStartedRunId")
+            # A queued assessment submitted after the first execution started must be reconsidered.
+            edit_work = f"before-first-run:{run_id}" if before_first and run_id else current_work
+            if expected_work is not _WORK_UNSPECIFIED and expected_work not in (current_work, edit_work):
+                raise ValueError("会话轮次已变化，请核对后重新评估")
+            work = current_work if priority else None
+            if (priority and (before_first or not work) and task.get("source") == "manual"
+                    and not any(task.get(key) for key in ("sessionId", "nativeSource", "branchSource"))):
+                work = "before-first-run"
+            if task.get("priority") != priority or task.get("priorityReviewedWork") != work:
+                current_priority_revision += 1
+                task.update(priority=priority, priorityRevision=current_priority_revision, revision=task["revision"] + 1)
+                if work:
+                    task["priorityReviewedWork"] = work
+                else:
+                    task.pop("priorityReviewedWork", None)
+                updated = self.db.execute("UPDATE board_tasks SET payload=? WHERE id=? AND payload=?",
+                                          (json.dumps(task, ensure_ascii=False), task_id, row["payload"]))
+                if updated.rowcount != 1:
+                    raise ValueError("任务已变化，请刷新后重新评估")
+            result = {"id": task_id, "revision": task["revision"], "priority": priority}
+            if priority_revision is not None:
+                result.update(priorityRevision=current_priority_revision, priorityReviewedWork=work)
+            return result
+
+    def apply(self, targets, action, sessions=(), *, process_error=False, completion_blocks=None):
         if action not in ACTIONS:
             raise ValueError("不支持此操作；进行中状态只能由真实执行更新")
         by_id = {s["id"]: s for s in sessions}
@@ -249,6 +378,9 @@ class TaskStore:
                     reason = "请先恢复任务"
                 elif action == "archive" and task["disposition"] == "trash":
                     reason = "回收站任务请先恢复，再归档"
+                elif action == "done":
+                    reason = ("任务已确认完成" if task["lane"] == "done"
+                              else source_completion_block(task, session) or (completion_blocks or {}).get(tid))
                 if reason:
                     skipped.append({"id": tid, "reason": reason})
                     continue
@@ -263,6 +395,7 @@ class TaskStore:
                                            if task["disposition"] == "trash" else "active")
                     task["previousDisposition"] = "active"
                 else:
+                    task.pop("observedRunReturn", None)
                     task.update(lane=action, manualLane=True)
                 task.update(updatedAt=now(), revision=task["revision"] + 1)
                 self._save(task)
@@ -400,7 +533,7 @@ class TaskStore:
             self._save(task)
             return task
 
-    def branch_source(self, task_id, workspace, targets, tool="codex"):
+    def branch_source(self, task_id, workspace, targets, tool="codex", *, opencode_scope=None):
         task = self.get(task_id)
         source = task.get("branchSource") if task else None
         if not source:
@@ -438,6 +571,9 @@ class TaskStore:
                         **({"messageIds": messages} if receipts else {})}
             before, after = ("beforeMessageId", "lastMessageId") if tool == "claude" else ("beforeTurnId", "lastTurnId")
             return {"threadId": source["threadId"], before if checkpoint["position"] == "before" else after: checkpoint["turnId"]}
+        if tool == "opencode" and (not opencode_scope or
+                source.get("sessionId") != f"opencode:store-{opencode_scope}:{source['threadId']}"):
+            raise ValueError("分支所属的 OpenCode 数据库未匹配，请核对来源卡片")
         return source["threadId"]
 
     def edit(self, task_id, revision, data):
@@ -632,6 +768,10 @@ class TaskStore:
         task = {k: v for k, v in task.items() if k not in ("session", "running")}
         task["currentRun"] = {k: v for k, v in run.items() if k not in ("answer", "title", "description", "inputs", "childInputs", "taskBaseline", "nativeReverts")}
         status = run["status"]
+        # Remember the first acknowledged business execution even if a later maintenance run replaces currentRun.
+        if (task.get("priorityReviewedWork") == "before-first-run" and run.get("gatewayTaskId")
+                and not run["request"].get("operation") and status in {"running", "completed"}):
+            task.setdefault("firstStartedRunId", run["id"])
         lane = ("review" if run.get("pendingApprovals") or run.get("unconfirmedDecisions") else "running") if status in ACTIVE_RUNS else "review" if status in ("completed", "unconfirmed") else "incomplete"
         task.update(lane=lane, manualLane=False, updatedAt=now(), revision=task["revision"] + 1,
                     tool=run["request"]["adapter"].removesuffix("-cli").removesuffix("-native"), model=run["request"].get("model", ""))

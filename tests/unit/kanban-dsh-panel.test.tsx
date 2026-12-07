@@ -20,6 +20,7 @@ it('embeds the real shared page, retains its instance while opening handoff cont
   render(<KanbanPanel call={call} ctx={{}} />);
   const iframe = await screen.findByTitle('newma看板');
   expect(iframe.getAttribute('src')).toContain('18990');
+  expect(iframe.getAttribute('allow')).toBe("clipboard-write 'src'");
   expect(call).toHaveBeenCalledWith('getKanban', { parentOrigin: window.location.origin, tryDefault: true });
   fireEvent.click(screen.getByRole('button', { name: '接棒 / 交棒' }));
   expect(screen.getByTitle('newma看板')).toBe(iframe);
@@ -273,6 +274,41 @@ it('refreshes an uncertain return once and withdraws the stale write action', as
   expect(call.mock.calls).toEqual([['getTransfers'], ['returnTransfer', { id: row.id, target: 'codex' }], ['getTransfers']]);
 });
 
+it('checks the existing result and exposes a copyable command for the verified new session', async () => {
+  const { TransferList } = components();
+  const row = { id: 'transfer-1', title: '合成任务', source: 'codex', hostSessionId: 'host-1', status: 'unconfirmed' };
+  const command = 'cd /project && codex resume new-session';
+  const call = vi.fn()
+    .mockResolvedValueOnce([row])
+    .mockResolvedValueOnce({ outcome: 'pending' })
+    .mockResolvedValueOnce({ outcome: 'verified', status: 'returned' })
+    .mockResolvedValueOnce([{ ...row, status: 'returned', returned: { target: 'codex', sessionId: 'new-session' } }])
+    .mockResolvedValueOnce({ command });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
+  try {
+    render(<TransferList ctx={{}} call={call} />);
+    fireEvent.click(await screen.findByRole('button', { name: '检查结果' }));
+    expect(await screen.findByText(/暂未找到可确认的会话/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: '交棒回填…' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: '检查结果' }));
+    fireEvent.click(await screen.findByRole('button', { name: '新会话续聊命令' }));
+    expect(await screen.findByText(command)).toBeTruthy();
+    expect(writeText).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: '复制续聊命令' }));
+    expect(await screen.findByText('已复制续聊命令')).toBeTruthy();
+    expect(writeText).toHaveBeenCalledExactlyOnceWith(command);
+    expect(call.mock.calls).toEqual([
+      ['getTransfers'], ['verifyTransfer', { id: row.id }], ['verifyTransfer', { id: row.id }],
+      ['getTransfers'], ['resumeTransfer', { id: row.id, side: 'returned' }],
+    ]);
+  } finally {
+    if (clipboard) Object.defineProperty(navigator, 'clipboard', clipboard);
+    else Reflect.deleteProperty(navigator, 'clipboard');
+  }
+});
+
 it('updates an already mounted panel after saving a new address, without reloading on unrelated settings', async () => {
   const { KanbanPanel, SettingsTab } = components();
   let settings = { kanbanUrl: '', autoTargets: 'both', autoHandoff: false, scheduledHandoff: false, intervalMinutes: 30 };
@@ -321,6 +357,55 @@ it('keeps the current board on a failed address save and ignores an obsolete con
   expect(await screen.findByText('保存失败：地址不可用')).toBeTruthy();
   expect(screen.getByTitle('newma看板')).toBe(iframe);
   expect(reads).toBe(2);
+});
+
+it('waits for the first DSH archive baseline before advertising cards and approvals', async () => {
+  const { apply } = components();
+  const origin = 'http://127.0.0.1:18990';
+  vi.spyOn(window, 'fetch').mockResolvedValue(new Response(JSON.stringify({ ok: true, result: { url: origin } })));
+  const openSession = vi.fn();
+  let renderSlot!: (props: object) => React.ReactNode;
+  const dispose = apply({
+    slots: {
+      inject: (name: string, register: () => void) => { if (name === 'main') register(); },
+      register: (_: object, slot: typeof renderSlot) => { renderSlot = slot; },
+    },
+    uiWorkspace: { openSession },
+  });
+  try {
+    const active = { id: 'active', displayTitle: '当前会话' };
+    const archived = { id: 'archived', displayTitle: '归档会话' };
+    const list = { phase: 'ready', ids: [active.id, archived.id], byId: { active, archived } };
+    const statuses = new Map(list.ids.map(id => [id, { pendingInteraction: { sessionId: id, kind: 'approval' } }]));
+    let workspace = { phase: 'pending', archivedSessionIds: [] as string[] };
+    const props = {
+      useSessions: (select: (value: object) => unknown) => select(list),
+      useWorkspaces: (select: (value: object) => unknown) => select(workspace),
+      useSessionStatus: (select: (value: object) => unknown) => select(statuses),
+    };
+    const view = render(<>{renderSlot(props)}</>);
+    const iframe = await screen.findByTitle('newma看板') as HTMLIFrameElement;
+    const post = vi.spyOn(iframe.contentWindow!, 'postMessage');
+    act(() => window.dispatchEvent(new MessageEvent('message', {
+      origin, source: iframe.contentWindow,
+      data: { protocol: 'kanban:dsh-sessions:v1', channelId: 'first-open', type: 'subscribe', history: true },
+    })));
+    expect(post.mock.calls.at(-1)?.[0].rows).toBeNull();
+
+    workspace = { phase: 'ready', archivedSessionIds: [archived.id] };
+    view.rerender(<>{renderSlot(props)}</>);
+    expect(post.mock.calls.at(-1)?.[0]).toMatchObject({ attentionAvailable: true, rows: [
+      { id: active.id, archived: false, waitingFor: 'approval' }, { id: archived.id, archived: true },
+    ] });
+    expect(post.mock.calls.at(-1)?.[0].rows[1]).not.toHaveProperty('waitingFor');
+    workspace = { phase: 'ready', archivedSessionIds: [] };
+    view.rerender(<>{renderSlot(props)}</>);
+    expect(post.mock.calls.at(-1)?.[0]).toMatchObject({ attentionAvailable: true, rows: [
+      { id: active.id, archived: false, waitingFor: 'approval' },
+      { id: archived.id, archived: false, waitingFor: 'approval' },
+    ] });
+    expect(openSession).not.toHaveBeenCalled();
+  } finally { dispose(); }
 });
 
 it('bridges only the current native list from the DSH main slot and opens only advertised sessions', async () => {
@@ -437,6 +522,105 @@ it('bridges only the current native list from the DSH main slot and opens only a
     expect(latest.rows.some((row: { id: string }) => row.id === current.id)).toBe(false);
     expect(getKanban).toHaveBeenCalledExactlyOnceWith('/handoff/api/getKanban', expect.anything());
   } finally { dispose(); }
+});
+
+it('searches and pages the full DSH catalog while scoping visibility and cursors', async () => {
+  const { KanbanFrame } = components();
+  const url = 'http://127.0.0.1:18990/';
+  const origin = new URL(url).origin;
+  const rows = Array.from({ length: 1004 }, (_, index) => ({
+    id: 'session-' + index, waitingFor: index === 500 ? 'approval' : undefined,
+    title: index >= 1000 ? '更早的交付报告' : '普通会话',
+    cwd: index === 1000 ? '/synthetic/alpha/demo' : index === 1001 ? '/synthetic/beta/demo/' : '/synthetic/other',
+    updatedAt: 2000 - index, archived: index === 1003, running: false,
+  }));
+  const catalog = (items: typeof rows) => ({ rows: items, recent: { rows: items.slice(0, 500), hasMore: true } });
+  const openSession = vi.fn(async () => {});
+  const ctx = { uiWorkspace: { openSession } };
+  let connection = 'ready';
+  const listeners = new Set<() => void>();
+  const boardConnection = {
+    getSnapshot: () => connection,
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => listeners.delete(listener); },
+  };
+  const panel = (items: typeof rows) => <KanbanFrame url={url} sessions={catalog(items)} ctx={ctx} boardConnection={boardConnection} />;
+  const view = render(panel(rows));
+  const iframe = screen.getByTitle('newma看板') as HTMLIFrameElement;
+  const post = vi.spyOn(iframe.contentWindow!, 'postMessage');
+  const send = (data: object, eventOrigin = origin) => act(() => window.dispatchEvent(new MessageEvent('message', {
+    source: iframe.contentWindow, origin: eventOrigin, data: { protocol: 'kanban:dsh-sessions:v1', channelId: 'history', ...data },
+  })));
+  const last = () => post.mock.calls.at(-1)?.[0];
+  send({ type: 'subscribe', history: true });
+  const scope = last().historyScope;
+  expect(last().rows).toHaveLength(500);
+  const find = (requestId: string, filter: object, extra = {}) => ({
+    type: 'history-request', scope, requestId, queryId: requestId, filter: { query: '', project: '', view: 'active', ...filter }, ...extra,
+  });
+  send(find('foreign', { query: '交付报告' }), 'http://127.0.0.1:9999');
+  send(find('old-frame', { query: '交付报告' }, { channelId: 'old-frame' }));
+  expect(post).toHaveBeenCalledTimes(1);
+  send(find('overview', {}));
+  expect(last().attentionCount).toBe(1);
+  expect(last().rows.some((row: { id: string }) => row.id === 'session-500')).toBe(false);
+  view.rerender(panel(rows.map(row => ({ ...row, waitingFor: undefined }))));
+  expect(last()).toMatchObject({ type: 'history-attention', queryId: 'overview', scope, attentionCount: 0 });
+  view.rerender(panel(rows));
+  send(find('waiting', { view: 'attention' }));
+  expect(last()).toMatchObject({ attentionCount: 1, rows: [rows[500]] });
+  send({ type: 'open-request', scope, requestId: 'open-waiting', queryId: 'waiting', nativeId: rows[500].id });
+  await act(async () => {});
+  expect(openSession).toHaveBeenCalledExactlyOnceWith('session-500');
+  openSession.mockClear();
+  send(find('all', {}));
+  expect(last().rows).toHaveLength(500);
+  const more = (requestId: string, cursor: string, queryId = 'all') =>
+    ({ type: 'history-request', scope, requestId, queryId, cursor });
+  send(more('unissued', '1000'));
+  expect(last().requestId).toBe('all');
+  const openOlder = (requestId: string, queryId: string, nativeId = 'session-1000') =>
+    send({ type: 'open-request', scope, requestId, queryId, nativeId });
+  openOlder('hidden', 'all');
+  expect(last().status).toBe('unavailable');
+  send(more('second', '500'));
+  expect(last().rows.map((row: { id: string }) => row.id)).toEqual(rows.slice(500, 1000).map(row => row.id));
+  send(more('retry-second', '500'));
+  expect(last()).toMatchObject({ requestId: 'retry-second', nextCursor: '1000', rows: rows.slice(500, 1000) });
+  send(more('third', '1000'));
+  expect(last()).toMatchObject({ rows: rows.slice(1000, 1003), nextCursor: undefined });
+  openOlder('visible', 'all');
+  await act(async () => {});
+  expect(openSession).toHaveBeenCalledExactlyOnceWith('session-1000');
+
+  send(find('filtered', { query: '  交付报告  ', project: '/synthetic/beta/demo' }));
+  expect(last()).toMatchObject({ rows: [rows[1001]] });
+  send(find('combined', { query: '  DSH   交付报告  BETA/demo  ' }));
+  expect(last()).toMatchObject({ rows: [rows[1001]] });
+  send(find('archive', { query: '交付报告', view: 'archive' }));
+  expect(last()).toMatchObject({ rows: [rows[1003]] });
+  send(find('project-only', { project: '/synthetic/alpha/demo' }));
+  expect(last()).toMatchObject({ rows: [rows[1000]] });
+  openOlder('old-query', 'all');
+  expect(last().status).toBe('unavailable');
+  send(more('old-cursor', '1000'));
+  expect(last().requestId).toBe('old-query');
+  send({ type: 'subscribe', history: true });
+  expect(last().historyScope).toBe(scope);
+  view.rerender(panel(rows.map(row => row.id === 'session-1000' ? { ...row, title: '修改较早标题' } : row)));
+  expect(last()).toMatchObject({ type: 'history-invalidated', queryId: 'project-only', scope });
+  openOlder('stale-query', 'project-only');
+  expect(last().status).toBe('unavailable');
+
+  send(find('before-disconnect', {}));
+  expect(last().nextCursor).toBe('500');
+  for (const state of ['disconnected', 'reload-required']) {
+    act(() => { connection = state; listeners.forEach(listener => listener()); });
+    expect(last()).toMatchObject({ type: 'snapshot', rows: null });
+    send(more('after-invalidation', '500', 'before-disconnect'));
+    openOlder('late-open', 'before-disconnect');
+    expect(last().rows).toBeNull();
+  }
+  expect(openSession).toHaveBeenCalledTimes(1);
 });
 
 it('clears pending navigation when the DSH workspace service is replaced with the same catalog', async () => {
@@ -669,4 +853,139 @@ it('observes generation changes before the main panel is first opened', async ()
     expect(screen.getByRole('button', { name: '重载 DSH 界面' })).toBeTruthy();
   } finally { dispose(); }
   expect(listeners.size).toBe(0);
+});
+
+it('reopens the board once after a user-requested DSH reload', () => {
+  const { apply } = components();
+  const selectPanel = vi.fn();
+  const ctx = {
+    layout: { selectPanel },
+    slots: {
+      inject: (name: string, register: () => void) => { if (name === 'main') register(); },
+      register: vi.fn(),
+    },
+  };
+  const key = 'newma:dsh:reopen-after-reload';
+  window.sessionStorage.setItem(key, String(Date.now()));
+  try {
+    apply(ctx)();
+    expect(selectPanel).toHaveBeenCalledExactlyOnceWith('handoff');
+    expect(ctx.slots.register.mock.invocationCallOrder[0]).toBeLessThan(selectPanel.mock.invocationCallOrder[0]);
+    expect(window.sessionStorage.getItem(key)).toBeNull();
+    apply(ctx)();
+    window.sessionStorage.setItem(key, String(Date.now() - 121_000));
+    apply(ctx)();
+    expect(selectPanel).toHaveBeenCalledTimes(1);
+    expect(window.sessionStorage.getItem(key)).toBeNull();
+  } finally { window.sessionStorage.removeItem(key); }
+});
+
+it('keeps a scoped import attached to its confirmation and withdraws a closed card', async () => {
+  const { KanbanFrame } = components();
+  const call = vi.fn(async () => ({ hostSessionId: 'host' }));
+  const scope = 'a'.repeat(64);
+  render(<KanbanFrame url="http://127.0.0.1:18990/" ctx={{ uiWorkspace: { openSession: vi.fn() } }} call={call} scopedStores={{ codex: [scope] }} />);
+  const iframe = screen.getByTitle('newma看板') as HTMLIFrameElement;
+  const request = { ...importRequest, type: 'scoped-import-request', scope };
+  handoff(iframe, { ...importRequest, scope });
+  handoff(iframe, { ...request, scope: 'b'.repeat(64) });
+  expect(screen.queryByRole('group', { name: '确认宿主接棒' })).toBeNull();
+  handoff(iframe, request);
+  handoff(iframe, { type: 'withdraw', requestId: request.requestId });
+  expect(screen.queryByRole('group', { name: '确认宿主接棒' })).toBeNull();
+  expect(call).not.toHaveBeenCalled();
+  handoff(iframe, { ...request, requestId: 'two' });
+  fireEvent.click(screen.getByRole('button', { name: '确认接棒到 DSH' }));
+  await act(async () => {});
+  expect(call).toHaveBeenCalledExactlyOnceWith('receiveScopedTransfer', { scope, title: request.title, source: 'codex', id: request.nativeId });
+});
+
+it('drops an outstanding handoff confirmation when the host connection changes', () => {
+  const { KanbanFrame } = components();
+  let phase = 'ready';
+  const listeners = new Set<() => void>();
+  const boardConnection = {
+    getSnapshot: () => phase,
+    subscribe(fn: () => void) { listeners.add(fn); return () => listeners.delete(fn); },
+    filterScope: () => 'current',
+  };
+  const call = vi.fn();
+  render(<KanbanFrame url="http://127.0.0.1:18990/" ctx={{ uiWorkspace: {} }} call={call} boardConnection={boardConnection} />);
+  const iframe = screen.getByTitle('newma看板') as HTMLIFrameElement;
+  handoff(iframe, importRequest);
+  expect(screen.getByRole('button', { name: '确认接棒到 DSH' })).toBeTruthy();
+  act(() => { phase = 'reload-required'; listeners.forEach(fn => fn()); });
+  handoff(iframe, { ...importRequest, requestId: 'late' });
+  expect(screen.queryByRole('button', { name: '确认接棒到 DSH' })).toBeNull();
+  expect(call).not.toHaveBeenCalled();
+});
+
+it('submits one host import when the confirmation is clicked twice in the same render', async () => {
+  const { KanbanFrame } = components();
+  const openSession = vi.fn();
+  const call = vi.fn(async () => ({ hostSessionId: 'only' }));
+  render(<KanbanFrame url="http://127.0.0.1:18990/" ctx={{ uiWorkspace: { openSession } }} call={call} />);
+  handoff(screen.getByTitle('newma看板') as HTMLIFrameElement, importRequest);
+  const confirm = screen.getByRole('button', { name: '确认接棒到 DSH' });
+  await act(async () => { confirm.click(); confirm.click(); });
+  expect(call).toHaveBeenCalledExactlyOnceWith('receiveTransfer', { source: 'codex', id: 'original', title: '合成任务' });
+  expect(openSession).toHaveBeenCalledExactlyOnceWith('only');
+});
+
+it.each(['withdraw', 'reload'] as const)('isolates a pending import after %s, even when its reply arrives during the next import', async reason => {
+  const { KanbanFrame } = components();
+  const replies: ((result: { hostSessionId: string }) => void)[] = [];
+  const call = vi.fn(() => new Promise(resolve => replies.push(resolve)));
+  const openSession = vi.fn();
+  render(<KanbanFrame url="http://127.0.0.1:18990/" ctx={{ uiWorkspace: { openSession } }} call={call} />);
+  const iframe = screen.getByTitle('newma看板') as HTMLIFrameElement;
+  const post = vi.spyOn(iframe.contentWindow!, 'postMessage');
+  handoff(iframe, importRequest);
+  fireEvent.click(screen.getByRole('button', { name: '确认接棒到 DSH' }));
+  if (reason === 'reload') fireEvent.load(iframe);
+  else handoff(iframe, { type: 'withdraw', requestId: importRequest.requestId });
+  expect(screen.queryByRole('group', { name: '确认宿主接棒' })).toBeNull();
+  handoff(iframe, { ...importRequest, requestId: 'two', nativeId: 'next' });
+  fireEvent.click(screen.getByRole('button', { name: '确认接棒到 DSH' }));
+  await act(async () => replies[0]({ hostSessionId: 'old' }));
+  expect(openSession).not.toHaveBeenCalled();
+  expect(post.mock.calls.some(([data]) => data.requestId === 'one' && data.type === 'result')).toBe(false);
+  expect((screen.getByRole('button', { name: '取消' }) as HTMLButtonElement).disabled).toBe(true);
+  await act(async () => replies[1]({ hostSessionId: 'new' }));
+  expect(openSession).toHaveBeenCalledExactlyOnceWith('new');
+  expect(post).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'two', status: 'opened' }), 'http://127.0.0.1:18990');
+});
+
+it.each(['hidden', 'workspace', 'unmounted'] as const)('drops late navigation after the handoff panel is %s', async reason => {
+  const { KanbanFrame } = components();
+  const openSession = vi.fn();
+  const ctx = { uiWorkspace: { openSession } };
+  let resolve!: (value: { hostSessionId: string }) => void;
+  const call = vi.fn(() => new Promise(r => { resolve = r; }));
+  const props = { url: 'http://127.0.0.1:18990/', ctx, call };
+  const view = render(<KanbanFrame {...props} />);
+  const iframe = screen.getByTitle('newma看板') as HTMLIFrameElement;
+  const post = vi.spyOn(iframe.contentWindow!, 'postMessage');
+  handoff(iframe, importRequest);
+  fireEvent.click(screen.getByRole('button', { name: '确认接棒到 DSH' }));
+  if (reason === 'unmounted') view.unmount();
+  else {
+    view.rerender(<KanbanFrame {...props} active={reason !== 'hidden'} ctx={reason === 'workspace' ? { uiWorkspace: { openSession } } : ctx} />);
+    expect(post).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'one', status: 'unconfirmed' }), 'http://127.0.0.1:18990');
+  }
+  await act(async () => resolve({ hostSessionId: 'stale' }));
+  expect(openSession).not.toHaveBeenCalled();
+  expect(post.mock.calls.some(([data]) => data.status === 'opened')).toBe(false);
+});
+
+it('preserves confirmation across renders when Cordis returns a fresh workspace service wrapper', async () => {
+  const { KanbanFrame } = components();
+  const openSession = vi.fn();
+  const ctx = { get uiWorkspace() { return { openSession }; } };
+  const call = vi.fn(async () => ({ hostSessionId: 'current' }));
+  render(<KanbanFrame url="http://127.0.0.1:18990/" ctx={ctx} call={call} />);
+  handoff(screen.getByTitle('newma看板') as HTMLIFrameElement, importRequest);
+  fireEvent.click(screen.getByRole('button', { name: '确认接棒到 DSH' }));
+  await act(async () => {});
+  expect(openSession).toHaveBeenCalledExactlyOnceWith('current');
 });

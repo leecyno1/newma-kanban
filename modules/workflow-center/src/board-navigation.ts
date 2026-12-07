@@ -8,9 +8,35 @@ function focusCard(card: HTMLElement) {
   scrollWithin(card.closest<HTMLElement>(".kb-cards"), card);
 }
 
+// auto-fill resolves to one pixel track per slot, including the empty slots.
+function gridColumns(list: Element | null | undefined) {
+  return list ? Math.max(1, getComputedStyle(list).gridTemplateColumns.match(/[\d.]+px/g)?.length ?? 0) : 1;
+}
+
+// Each quadrant scrolls independently. Enter its near edge beside the visible origin.
+function visibleEdgeCard(origin: HTMLElement, target: Element, tracks: number, direction: number) {
+  const source = origin.getBoundingClientRect();
+  const sourceList = origin.parentElement!.getBoundingClientRect();
+  const bounds = target.getBoundingClientRect();
+  if (!source.height || !sourceList.height || !bounds.height) return;
+  const y = (Math.max(source.top, sourceList.top) + Math.min(source.bottom, sourceList.bottom)) / 2;
+  const cards = target.querySelectorAll<HTMLElement>(":scope > .kb-card");
+  let nearest: HTMLElement | undefined;
+  let distance = Infinity;
+  for (let row = 0; row < cards.length; row += tracks) {
+    const card = cards[direction === 1 ? row : Math.min(row + tracks, cards.length) - 1]!;
+    const box = card.getBoundingClientRect();
+    const top = Math.max(bounds.top, box.top), bottom = Math.min(bounds.bottom, box.bottom);
+    if (bottom <= top) continue;
+    const delta = Math.abs(y - (top + bottom) / 2);
+    if (delta < distance) { nearest = card; distance = delta; }
+  }
+  return nearest;
+}
+
 /** Navigate the matrix without changing selection or starting a conversation. */
 export function useBoardNavigation(root: RefObject<HTMLElement | null>, rows: BoardCard[], limits: Record<string, number>,
-  setLimits: Dispatch<SetStateAction<Record<string, number>>>, sections?: { id: string; columns: { key: string; tasks: BoardCard[] }[] }[]) {
+  setLimits: Dispatch<SetStateAction<Record<string, number>>>, sections?: { id: string; columns: { key: string; tasks: BoardCard[] }[]; matrixColumns?: number }[]) {
   const pending = useRef<{ origin: HTMLElement; id: string } | undefined>(undefined);
   useLayoutEffect(() => {
     const request = pending.current;
@@ -35,11 +61,39 @@ export function useBoardNavigation(root: RefObject<HTMLElement | null>, rows: Bo
     const current = groups[column];
     if (!current) return;
     const row = current.tasks.findIndex(task => task.id === origin.dataset.kbTaskId);
+    const width = section?.matrixColumns;
     let index = row;
-    if (event.key === "ArrowUp" || event.key === "ArrowDown") {
-      index += event.key === "ArrowDown" ? 1 : -1;
+    const vertical = event.key === "ArrowUp" || event.key === "ArrowDown";
+    const direction = event.key === "ArrowDown" || event.key === "ArrowRight" ? 1 : -1;
+    if (width) {
+      const tracks = gridColumns(origin.parentElement);
+      const line = Math.floor(row / tracks);
+      const slot = row % tracks;
+      const lastLine = Math.floor((current.tasks.length - 1) / tracks);
+      if (vertical && line + direction >= 0 && line + direction <= lastLine) {
+        index = Math.min(row + direction * tracks, current.tasks.length - 1);
+      } else if (!vertical && slot + direction >= 0 && slot + direction < tracks && row + direction < current.tasks.length) {
+        index = row + direction;
+      } else {
+        const adjacent = column + (vertical ? direction * width : direction);
+        const target = groups[adjacent];
+        if (!target?.tasks.length || (!vertical && Math.floor(column / width) !== Math.floor(adjacent / width))) return;
+        column = adjacent;
+        const targetList = event.currentTarget.querySelectorAll(".kb-quadrant > .kb-cards")[column];
+        const targetTracks = gridColumns(targetList);
+        if (!vertical && targetList) {
+          const edge = visibleEdgeCard(origin, targetList, targetTracks, direction);
+          if (edge) { event.preventDefault(); event.stopPropagation(); focusCard(edge); return; }
+        }
+        const targetLast = target.tasks.length - 1;
+        const targetLastLine = Math.floor(targetLast / targetTracks);
+        const targetLine = vertical ? (direction === 1 ? 0 : targetLastLine) : Math.min(line, targetLastLine);
+        const targetSlot = vertical ? Math.min(slot, targetTracks - 1) : (direction === 1 ? 0 : targetTracks - 1);
+        index = Math.min(targetLast, targetLine * targetTracks + targetSlot);
+      }
+    } else if (vertical) {
+      index += direction;
     } else {
-      const direction = event.key === "ArrowRight" ? 1 : -1;
       do { column += direction; } while (groups[column]?.tasks.length === 0);
       index = Math.min(row, (groups[column]?.tasks.length || 0) - 1);
     }

@@ -20,7 +20,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
 const TARGETS = new Set(['codex', 'qoder', 'claude', 'both'])
 
 /** 默认设置文件路径。 */
-export const defaultFile = () => join(homedir(), '.dsh', 'handoff-settings.json')
+export const defaultFile = () => join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'handoff-settings.json')
 
 /** 把任意补丁归一成合法设置字段。 */
 function sanitize(patch, base) {

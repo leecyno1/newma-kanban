@@ -1,3 +1,4 @@
+import { version as boardVersion } from "../package.json";
 export const KANBAN_HOSTS = {
   desk: "Desk",
   dsh: "DSH", "hermes-webui": "Hermes WebUI", "hermes-desktop": "Hermes Desktop",
@@ -26,7 +27,8 @@ export function connectKanbanAppearance(onHostReady?: () => void, onHostProbe?: 
   const root = document.documentElement;
   const previousHost = root.getAttribute("data-kanban-host"), previousTheme = root.getAttribute("data-theme");
   root.setAttribute("data-kanban-host", identity.host);
-  const ready = () => window.parent.postMessage({ protocol: "kanban:host:v1", type: "ready", host: identity.host }, identity.parentOrigin);
+  const ready = () => window.parent.postMessage({ protocol: "kanban:host:v1", type: "ready", host: identity.host,
+    ...(identity.host === "dsh" ? { board: { version: boardVersion, attentionSummary: true } } : {}) }, identity.parentOrigin);
   let acknowledged = false;
   const acknowledge = () => {
     if (acknowledged) return;

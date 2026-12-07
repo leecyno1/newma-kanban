@@ -43,8 +43,8 @@ def test_selected_refresh_rereads_source_and_process_state_without_scanning_othe
     source_fixture(tmp_path)
     owners = []
     c = module.Catalog(tmp_path, process_reader=lambda: list(owners))
-    c.refresh()
-    unrelated = {key: record for key, record in c.records.items() if key != tool + ":selected"}
+    selected_id = next(row["id"] for row in c.refresh()["sessions"] if row["tool"] == tool and row["nativeId"] == "selected")
+    unrelated = {key: record for key, record in c.records.items() if key != selected_id}
     if tool in {"claude", "qoder"}:
         path = tmp_path / f".{tool}/projects/demo/selected.jsonl"
         with path.open("a") as stream:
@@ -60,7 +60,7 @@ def test_selected_refresh_rereads_source_and_process_state_without_scanning_othe
         with sqlite3.connect(path) as db:
             db.execute(f"UPDATE {table} SET title='Updated selected' WHERE id='selected'")
     owners.append({"tool": tool, "pid": 1234, "cwd": str(tmp_path)})
-    expected = next(row for row in module.Catalog(tmp_path, process_reader=lambda: list(owners)).refresh()["sessions"] if row["id"] == tool + ":selected")
+    expected = next(row for row in module.Catalog(tmp_path, process_reader=lambda: list(owners)).refresh()["sessions"] if row["id"] == selected_id)
     monkeypatch.setattr(c, "refresh", lambda: pytest.fail("selected read scanned the whole catalog"))
     for other in set(module.TOOLS) - {tool}:
         if other not in {"claude", "qoder"}:
@@ -68,7 +68,7 @@ def test_selected_refresh_rereads_source_and_process_state_without_scanning_othe
     calls = []
     original = module.query
     monkeypatch.setattr(module, "query", lambda path, sql, params=(): (calls.append((sql, params)), original(path, sql, params))[1])
-    result = c.refresh_session(tool + ":selected")
+    result = c.refresh_session(selected_id)
     assert result == expected and result["title"] == "Updated selected" and result["ownerDetected"]
     assert all(c.records[key] is record for key, record in unrelated.items())
     assert all(params == ("selected",) for sql, params in calls if not sql.startswith("PRAGMA"))

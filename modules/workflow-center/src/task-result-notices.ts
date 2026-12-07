@@ -15,6 +15,7 @@ export function taskResultMarker(task: BoardTask): string | undefined {
 /** Local observation, not a server unread count or a task completion decision. */
 export function createTaskResultNotices() {
   const observed = new Map<string, string | undefined>();
+  const completedReplies = new Map<string, string>();
   let pending: ReadonlySet<string> = new Set();
   const listeners = new Set<() => void>();
   function publish(next: Set<string>) {
@@ -26,6 +27,15 @@ export function createTaskResultNotices() {
     observe(tasks: readonly BoardTask[]) {
       let next: Set<string> | undefined;
       for (const task of tasks) {
+        const session = task.session;
+        const reply = session?.lastReply;
+        if (session && reply?.status === "completed") {
+          const identity = JSON.stringify([session.id, reply.id]);
+          const seen = completedReplies.get(task.id) === identity;
+          completedReplies.set(task.id, identity);
+          // Losing the native turn ID can uncover a receipt already seen beneath it.
+          if (seen && !task.currentRun && !session.lastTurnId) continue;
+        }
         const marker = taskResultMarker(task), known = observed.has(task.id), previous = observed.get(task.id);
         // First observation establishes a baseline; don't flag all old sessions.
         if (known && marker && marker !== previous && !pending.has(task.id)) (next ||= new Set(pending)).add(task.id);

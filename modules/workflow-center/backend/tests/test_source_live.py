@@ -112,3 +112,110 @@ def test_tool_detail_checks_task_scope_and_connection(tmp_path):
     assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
     assert response.json()["output"] == "synthetic"
     store.close()
+
+
+def test_scoped_live_checks_database_for_reads_writes_and_receipts(tmp_path):
+    import sqlite3
+
+    root = tmp_path / "custom/opencode"
+    root.mkdir(parents=True)
+    with sqlite3.connect(root / "opencode.db") as db:
+        db.execute("CREATE TABLE session(id,title,directory,time_updated,time_archived,parent_id)")
+        db.execute("INSERT INTO session VALUES('ses_same','Blue',?,1,NULL,NULL)", (str(tmp_path),))
+    catalog = Catalog(tmp_path, process_reader=lambda: [], opencode_root=root)
+    card, = catalog.refresh()["sessions"]
+    store = TaskStore()
+    store.sync([card])
+    task = store.session_task(card["id"])
+
+    class Live:
+        store_scope = "0" * 64
+        calls = 0
+
+        async def send(self, session, workspace, **kwargs):
+            self.calls += 1
+            return {"sessionId": session, "status": "delivered", "messageId": "msg_test"}
+
+    live = Live()
+    with TestClient(create_app(catalog=catalog, task_store=store, source_live=live,
+                               run_targets={"project": {"workspace": str(tmp_path)}})) as client:
+        client.headers["X-Local-Session-Token"] = client.get("/api/local-session-connection").json()["token"]
+        url = f"/api/local-sessions/tasks/{task['id']}/source-live"
+        payload = {"revision": task["revision"], "requestId": "test-scope-1", "text": "synthetic", "confirm": True}
+        assert client.get(url).status_code == 409
+        assert client.get(url + "/events").status_code == 409
+        assert client.post(url + "/messages", json=payload).status_code == 409
+        assert live.calls == 0
+        live.store_scope = card["storeScope"]
+        assert client.post(url + "/messages", json=payload).json() == {
+            "sessionId": "ses_same", "status": "delivered", "messageId": "msg_test", "storeScope": live.store_scope}
+        assert live.calls == 1
+    store.close()
+
+
+def test_completion_reads_only_the_matching_live_source_and_skips_blocked_cards(tmp_path):
+    scope = "a" * 64
+    catalog = Catalog(tmp_path, process_reader=lambda: [])
+    live_card = catalog.card("opencode", "ses_same", "Live", str(tmp_path), 0, db=tmp_path / "a.db", store_scope=scope)
+    other_card = catalog.card("opencode", "ses_same", "Other database", str(tmp_path), 0,
+                              db=tmp_path / "b.db", store_scope="b" * 64)
+    history = catalog.card("opencode", "ses_history", "History", str(tmp_path / "elsewhere"), 0)
+    catalog.refresh = lambda: {"sessions": [live_card, other_card, history], "processError": False, "providers": []}
+
+    class Live:
+        store_scope = scope
+        result = {"status": "idle", "permissionsAvailable": True, "permissions": [], "pendingQuestions": 0,
+                  "pendingDelivery": False, "unconfirmedApprovals": [], "unconfirmedQuestions": []}
+        calls = []
+        after_read = None
+
+        async def view(self, session, workspace):
+            self.calls.append((session, workspace))
+            if self.after_read:
+                self.after_read()
+            if isinstance(self.result, Exception):
+                raise self.result
+            return self.result
+
+    live = Live()
+    with TestClient(create_app(catalog=catalog, source_live=live,
+                               run_targets={"project": {"workspace": str(tmp_path)}})) as client:
+        client.headers["X-Local-Session-Token"] = client.get("/api/local-session-connection").json()["token"]
+        tasks = {row["sessionId"]: row for row in client.get("/api/local-sessions/board").json()["tasks"]}
+
+        def complete(*cards):
+            response = client.post("/api/local-sessions/tasks/batch", json={"action": "done", "targets": [
+                {"id": tasks[card["id"]]["id"], "revision": tasks[card["id"]]["revision"]} for card in cards
+            ]})
+            assert response.status_code == 200
+            return response.json()
+
+        settled = live.result
+        live.result = {**settled, "permissions": [{"id": "per_a"}]}
+        mixed = complete(live_card, other_card, history)
+        assert [row["sessionId"] for row in mixed["changed"]] == [history["id"]]
+        assert [row["reason"] for row in mixed["skipped"]] == [
+            "OpenCode 原会话仍在等待审批或回答", "原 OpenCode 服务与当前卡片的数据目录不匹配"]
+        assert live.calls == [("ses_same", tmp_path.resolve())]
+        for state, reason in [
+            ({"pendingDelivery": True}, "OpenCode 投递或审批回执待核验"),
+            ({"unconfirmedQuestions": ["que_1"]}, "OpenCode 投递或审批回执待核验"),
+            ({"status": "busy"}, "OpenCode 原会话仍在执行"),
+            ({"permissionsAvailable": False}, "OpenCode 原会话状态暂不可核验"),
+        ]:
+            live.result = {**settled, **state}
+            assert complete(live_card)["skipped"][0]["reason"] == reason
+        live.result = settled
+        live.after_read = lambda: live_card.update(cwd=str(tmp_path / "elsewhere"))
+        assert "来源已变化" in complete(live_card)["skipped"][0]["reason"]
+        live_card["cwd"] = str(tmp_path)
+        live.after_read = None
+        from httpx import ConnectError
+        live.result = ConnectError("synthetic connection failure")
+        assert "暂不可核验" in complete(live_card)["skipped"][0]["reason"]
+        live.result = settled
+        catalog.refresh = lambda: {"sessions": [history], "processError": False, "providers": []}
+        assert "暂不可核验" in complete(live_card)["skipped"][0]["reason"]
+        catalog.refresh = lambda: {"sessions": [live_card, other_card, history], "processError": False, "providers": []}
+        accepted = complete(live_card)["changed"][0]
+        assert accepted["lane"] == "done" and accepted["disposition"] == "active"

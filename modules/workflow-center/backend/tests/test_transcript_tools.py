@@ -327,14 +327,14 @@ def test_database_history_contains_tool_only_steps(tmp_path, source):
             part = {'type': 'tool', 'tool': 'bash', 'state': {'status': 'completed', 'input': {'command': 'printf synthetic'}, 'output': 'db output'}}
             db.execute('INSERT INTO part VALUES (?,?,?,?,?)', ('part_1', 'm', 'test', 1, json.dumps(part)))
     catalog = Catalog(tmp_path, process_reader=lambda: [])
-    catalog.card(source, 'test', 'Synthetic', str(tmp_path), 0, db=path)
+    key = catalog.card(source, 'test', 'Synthetic', str(tmp_path), 0, db=path)['id']
     if source == 'codex':
         catalog.records['codex:test']['history'] = path
-    page = catalog.messages(source + ':test', limit=100)
+    page = catalog.messages(key, limit=100)
     message = next(m for m in page['messages'] if m.get('tools'))
     step, = message['tools']
     assert message['role'] == 'assistant' and message['text'] == ''
-    detail = catalog.tool_detail(source + ':test', message['id'], step['id'])
+    detail = catalog.tool_detail(key, message['id'], step['id'])
     assert detail['command'] == 'printf synthetic' and detail['output'] == 'db output'
     assert 'db output' not in json.dumps(page)
 

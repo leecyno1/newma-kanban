@@ -32,8 +32,8 @@ export function useSessionComposer(client: object, taskId?: string, sessionId?: 
   }
   const state = useSyncExternalStore(listener => { entry.listeners.add(listener); return () => { entry.listeners.delete(listener); }; }, () => entry.value);
   useQuestionDraftWarning(!!state.text && (!storage.enabled || !!state.recoveryBlocked || !entry.persisted));
-  function saveCurrent() {
-    const { text, model, liveStartModel, request, receipt, pendingMessages, consumedSourceMessages } = entry.value;
+  function saveCurrent(value = entry.value) {
+    const { text, model, liveStartModel, request, receipt, pendingMessages, consumedSourceMessages } = value;
     // Store prompts and receipt identity in this tab, never replies, authorization or the connection token.
     const pending = receipt && !["completed", "cancelled"].includes(receipt.status) ? { id: receipt.id, sessionId: receipt.sessionId,
       status: receipt.status, startedAt: receipt.startedAt, requestedModel: receipt.requestedModel, source: receipt.source, answer: "", error: "" } : undefined;
@@ -61,7 +61,22 @@ export function useSessionComposer(client: object, taskId?: string, sessionId?: 
     entry.listeners.forEach(listener => listener());
     return !error;
   }
-  return { ...state, update,
+  function transferableText() {
+    const value = entry.value;
+    if (value.recoveryBlocked || value.request || value.sending || value.stopping || value.checking
+      || value.pendingMessages.length || ["running", "unconfirmed"].includes(value.receipt?.status || "")) return undefined;
+    return value.text;
+  }
+  return { ...state, update, transferableText,
+    copyIntoEmpty(text: string) {
+      if (!storage.enabled || !text.trim() || transferableText() !== "") return false;
+      const next = { ...entry.value, text, storageNote: "已保存草稿副本" };
+      if (saveCurrent(next)) return false;
+      entry.value = next;
+      entry.persisted = true;
+      entry.listeners.forEach(listener => listener());
+      return true;
+    },
     acknowledgeRecovery() {
       if (!entry.value.recoveryBlocked) return true;
       const error = saveCurrent();

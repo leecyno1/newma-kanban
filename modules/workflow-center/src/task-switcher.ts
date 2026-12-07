@@ -1,5 +1,5 @@
-import type { BoardTask } from "./local-session-client";
-import { TASK_LANES, TOOL_NAMES, taskTime } from "./task-board-model";
+import type { BoardCard } from "./dsh-board-sessions";
+import { TASK_LANES, BOARD_SOURCE_NAMES, taskTime } from "./task-board-model";
 import { composerStorage } from "./composer-storage";
 
 const visits = new WeakMap<object, { scope?: string; ids: string[]; unsaved: boolean }>();
@@ -21,26 +21,26 @@ export function rememberTaskVisit(client: object, id: string) {
   visits.set(client, { scope: storage.scope, ids, unsaved: !!storage.save(ids) });
 }
 
-type SwitchIndexRow = { task: BoardTask; title: string; text: string; time: number };
-const taskIndexes = new WeakMap<BoardTask, SwitchIndexRow>();
-const snapshotIndexes = new WeakMap<readonly BoardTask[], SwitchIndexRow[]>();
+type SwitchIndexRow = { task: BoardCard; title: string; text: string; time: number };
+const taskIndexes = new WeakMap<BoardCard, SwitchIndexRow>();
+const snapshotIndexes = new WeakMap<readonly BoardCard[], SwitchIndexRow[]>();
 
 /** Board snapshots are immutable; cache query-independent ordering once per snapshot. */
-export function indexSwitchTasks(tasks: readonly BoardTask[]) {
+export function indexSwitchTasks(tasks: readonly BoardCard[]) {
   const cached = snapshotIndexes.get(tasks);
   if (cached) return cached;
   const index = tasks.map(task => {
     let row = taskIndexes.get(task);
     if (!row) {
       row = { task, title: task.title.toLocaleLowerCase(),
-        text: [task.title, task.project, task.tool, TOOL_NAMES[task.tool], task.model, task.description,
+        text: [task.title, task.id, task.project, task.tool, BOARD_SOURCE_NAMES[task.tool], ...(task.source === "dsh" ? [task.nativeId, task.cwd] : [task.model, task.description]),
           TASK_LANES.find(lane => lane.id === task.lane)?.title,
           task.disposition === "archive" ? "归档" : task.disposition === "trash" ? "回收站" : ""].join(" ").toLocaleLowerCase(),
         time: Date.parse(taskTime(task)) || 0 };
       taskIndexes.set(task, row);
     }
     return row;
-  }).sort((a, b) => Number(!!b.task.session?.pinned) - Number(!!a.task.session?.pinned)
+  }).sort((a, b) => Number(b.task.source !== "dsh" && !!b.task.session?.pinned) - Number(a.task.source !== "dsh" && !!a.task.session?.pinned)
     || b.time - a.time || a.task.id.localeCompare(b.task.id));
   snapshotIndexes.set(tasks, index);
   return index;
@@ -51,7 +51,7 @@ export function findSwitchTasks(index: ReturnType<typeof indexSwitchTasks>, quer
   const recent = new Map(recentIds.filter(id => id !== currentId).map((id, i) => [id, i]));
   const score = (row: (typeof index)[number]) => !needle ? recent.has(row.task.id) ? 0 : row.task.id === currentId ? 1 : 2
     : row.title === needle ? 0 : row.title.startsWith(needle) ? 1 : row.title.includes(needle) ? 2 : 3;
-  const groups = Array.from({ length: needle ? 4 : 3 }, () => new Map<number, BoardTask[]>());
+  const groups = Array.from({ length: needle ? 4 : 3 }, () => new Map<number, BoardCard[]>());
   for (const row of index) {
     if ((!includeOrganized && row.task.disposition !== "active") || !terms.every(term => row.text.includes(term))) continue;
     const group = groups[score(row)]!, rank = recent.get(row.task.id) ?? recent.size;

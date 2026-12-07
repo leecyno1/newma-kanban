@@ -3,7 +3,7 @@ import React from "react";
 import { cleanup, fireEvent, render, screen, waitFor, act, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TaskBoard } from "../../modules/workflow-center/src/TaskBoard";
-import type { BoardSnapshot, BoardTask } from "../../modules/workflow-center/src/local-session-client";
+import type { BoardSnapshot, BoardTask, LocalMessages, RunEvent } from "../../modules/workflow-center/src/local-session-client";
 import * as boardModel from "../../modules/workflow-center/src/task-board-model";
 
 const connection = vi.hoisted(() => ({ create: vi.fn() }));
@@ -16,9 +16,124 @@ beforeEach(() => {
   HTMLDialogElement.prototype.close = function () { this.open = false; };
 });
 afterEach(() => {
-  cleanup(); vi.restoreAllMocks();
+  cleanup(); vi.restoreAllMocks(); vi.unstubAllGlobals();
   HTMLDialogElement.prototype.showModal = originalShowModal;
   HTMLDialogElement.prototype.close = originalClose;
+});
+
+function makeCardsVisible() {
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(private receive: IntersectionObserverCallback) {}
+    observe(target: HTMLElement) {
+      queueMicrotask(() => { if (target.isConnected) this.receive([{ isIntersecting: true } as IntersectionObserverEntry], this as unknown as IntersectionObserver); });
+    }
+    disconnect() {}
+  });
+}
+
+it("shows only current assistant output on a visible running card and closes the preview on demand", async () => {
+  makeCardsVisible();
+  const first = snapshot("running"), client = editableBoard();
+  const task = first.tasks[0]!;
+  task.running = true;
+  task.currentRun = { id: "run-a", status: "running", gatewayTaskId: "gateway-a", request: {} } as BoardTask["currentRun"];
+  const watch = vi.fn((_task: string, _run: string, _after: number, _receive: (event: RunEvent) => void,
+    _signal: AbortSignal, _synced: () => void) => new Promise<void>(() => {}));
+  client.board.mockResolvedValue(first);
+  connection.create.mockReturnValue({ ...client, watchRun: watch });
+  render(<TaskBoard />);
+  fireEvent.click(screen.getByRole("button", { name: "连接本机" }));
+  await waitFor(() => expect(watch).toHaveBeenCalledTimes(1));
+  const [taskId, run, after, receive, signal, synced] = watch.mock.calls[0]!;
+  expect([taskId, run, after]).toEqual([task.id, "run-a", 0]);
+  const event = (sequence: number, data: RunEvent["data"], gateway = "gateway-a") => receive({ taskId: gateway, type: "progress", sequence, data });
+  act(() => {
+    event(1, { kind: "text", text: "上一轮历史内容", itemId: "old" });
+    event(2, { kind: "turn", turnId: "current" });
+    event(3, { kind: "summary-delta", delta: "合成推理", itemId: "private" });
+    event(4, { kind: "tool-output", delta: "合成命令原始输出", itemId: "tool" });
+    event(5, { kind: "text-delta", delta: "Running ", itemId: "assistant" });
+  });
+  expect(screen.queryByRole("group", { name: "助手输出预览" })).toBeNull();
+  act(() => {
+    event(6, { kind: "text-delta", delta: "checks", itemId: "assistant" });
+    event(7, { kind: "text", text: "错来源内容", itemId: "other" }, "wrong-gateway");
+    synced();
+  });
+  const panel = await screen.findByRole("group", { name: "助手输出预览" });
+  expect(panel.querySelector("code")?.textContent).toBe("Running checks");
+  act(() => event(7, { kind: "text-delta", delta: " complete", itemId: "assistant" }));
+  await within(panel).findByText("Running checks complete");
+  fireEvent.click(screen.getByLabelText("看板工具"));
+  fireEvent.click(screen.getByRole("button", { name: "卡片实时输出" }));
+  try {
+    expect(signal.aborted).toBe(true);
+    expect(screen.queryByRole("group", { name: "助手输出预览" })).toBeNull();
+    expect(client.startRun).not.toHaveBeenCalled();
+  } finally { window.localStorage?.removeItem("newma.kanban.card-output.v1"); }
+});
+
+it("holds the original history as a baseline and clears text when the source changes", async () => {
+  makeCardsVisible();
+  const first = snapshot("running"), client = editableBoard(), sessionId = "qoder:synthetic";
+  const session = { id: sessionId, status: "running", statusReason: "合成任务正在执行" } as LocalMessages["session"];
+  first.tasks[0] = { ...first.tasks[0]!, source: "session", session, sessionId, running: true };
+  client.board.mockResolvedValue(first);
+  const watch = vi.fn((_id: string, _receive: (data: LocalMessages) => void, _signal: AbortSignal,
+    _activity: unknown, _limit: number) => new Promise<void>(() => {}));
+  connection.create.mockReturnValue({ ...client, watchMessages: watch });
+  render(<TaskBoard />);
+  fireEvent.click(screen.getByRole("button", { name: "连接本机" }));
+  await waitFor(() => expect(watch).toHaveBeenCalledTimes(1));
+  const [id, receive, signal, , limit] = watch.mock.calls[0]!;
+  expect([id, limit]).toEqual([sessionId, 4]);
+  const history = (id: string, text: string, sourceId = "source-a"): LocalMessages => ({ session, historyNote: "", sourceId,
+    messages: [{ id, role: "assistant", text }] });
+  act(() => receive(history("old", "先前的输出")));
+  expect(screen.queryByRole("group", { name: "助手输出预览" })).toBeNull();
+  act(() => receive(history("current", "实时写入的输出")));
+  await screen.findByText("实时写入的输出");
+  act(() => receive(history("current", "同一个会话 ID 的另一份记录", "source-b")));
+  expect(screen.queryByRole("group", { name: "助手输出预览" })).toBeNull();
+  const next = snapshot("review", 2);
+  act(() => client.watchBoard.mock.calls[0]![0](next));
+  expect(signal.aborted).toBe(true);
+});
+
+it("moves the same card between visible lanes and honors reduced motion", async () => {
+  const client = editableBoard();
+  const preference = { matches: false, addEventListener: vi.fn(), removeEventListener: vi.fn() };
+  vi.stubGlobal("matchMedia", () => preference);
+  const cancel = vi.fn();
+  const animate = vi.fn(() => ({ finished: new Promise(() => {}), cancel }));
+  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "animate");
+  Object.defineProperty(HTMLElement.prototype, "animate", { value: animate, configurable: true });
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    if (this.dataset.kbTaskId) {
+      const x = { incomplete: 210, running: 390, review: 570 }[this.dataset.kbLane!] ?? 20;
+      return new DOMRect(x, 220, 140, 90);
+    }
+    return new DOMRect(0, 100, 900, 500);
+  });
+  try {
+    connection.create.mockReturnValue(client);
+    const view = render(<TaskBoard />);
+    fireEvent.click(screen.getByRole("button", { name: "连接本机" }));
+    await screen.findByRole("article", { name: "合成状态验收" });
+    act(() => client.watchBoard.mock.calls[0]![0](snapshot("running", 2)));
+    expect(animate.mock.calls.length).toBe(2);
+    expect(animate.mock.calls[0]).toEqual([[{ transform: "translate(-180px, 0px)" }, { transform: "translate(0, 0)" }], expect.objectContaining({ duration: 240 })]);
+    expect(screen.getByRole("article", { name: "合成状态验收" }).getAttribute("data-kb-lane")).toBe("running");
+    fireEvent.scroll(view.container.querySelector(".kb-cards")!);
+    expect(cancel).toHaveBeenCalledTimes(2);
+    preference.matches = true;
+    act(() => client.watchBoard.mock.calls[0]![0](snapshot("review", 3)));
+    expect(animate.mock.calls.length).toBe(2);
+    expect(screen.getByRole("article", { name: "合成状态验收" }).getAttribute("data-kb-lane")).toBe("review");
+  } finally {
+    if (original) Object.defineProperty(HTMLElement.prototype, "animate", original);
+    else Reflect.deleteProperty(HTMLElement.prototype, "animate");
+  }
 });
 
 function snapshot(lane = "incomplete", revision = 1): BoardSnapshot {
@@ -152,6 +267,58 @@ function editableBoard() {
       adapters: [{ id: "codex-native", label: "Codex", conversation: true, editing: true, models: [] }], note: "synthetic" })),
     taskRuns: vi.fn(async () => ({ runs: [] })), startRun: vi.fn(), changeTasks: vi.fn() };
 }
+
+it("uses the same completion guard for drag and batch and leaves approvals in place", async () => {
+  const client = editableBoard(), baseline = snapshot("review");
+  const ready = { ...baseline.tasks[0]!, currentRun: { status: "completed" } as BoardTask["currentRun"] };
+  const waiting: BoardTask = { ...baseline.tasks[0]!, id: "waiting", title: "原会话审批", source: "session", sessionId: "codex:waiting",
+    session: { id: "codex:waiting", status: "attention", waitingFor: ["approval"] } as BoardTask["session"] };
+  baseline.tasks = [ready, waiting];
+  client.board.mockResolvedValue(baseline);
+  client.changeTasks.mockResolvedValue({ changed: [{ ...ready, lane: "done", revision: 2 }], skipped: [] });
+  connection.create.mockReturnValue(client);
+  render(<TaskBoard />); fireEvent.click(screen.getByRole("button", { name: "连接本机" }));
+  await screen.findByRole("article", { name: "原会话审批" });
+  fireEvent.click(screen.getByRole("tab", { name: "按进度" }));
+  const approval = screen.getByRole("article", { name: "原会话审批" });
+  expect(within(approval).getByRole("button", { name: "查看原会话" })).toBeTruthy();
+  const original = Object.getOwnPropertyDescriptor(document, "elementFromPoint");
+  Object.defineProperty(document, "elementFromPoint", { configurable: true, value: () => document.querySelector('[data-kb-drop="done"]') });
+  try {
+    const grip = within(approval).getByRole("button", { name: "拖动任务" });
+    fireEvent(grip, new MouseEvent("pointerdown", { bubbles: true, button: 0, clientX: 10, clientY: 10 }));
+    fireEvent(window, new MouseEvent("pointerup", { clientX: 20, clientY: 20 }));
+    expect(screen.getByRole("status").textContent).toContain("等你审批或回答");
+    expect(client.changeTasks).not.toHaveBeenCalled();
+  } finally {
+    if (original) Object.defineProperty(document, "elementFromPoint", original);
+    else Reflect.deleteProperty(document, "elementFromPoint");
+  }
+
+  fireEvent.click(screen.getByRole("button", { name: "多选管理" }));
+  fireEvent.click(screen.getByRole("button", { name: "全选当前筛选结果" }));
+  fireEvent.click(screen.getByRole("button", { name: "批量确认完成" }));
+  expect(client.changeTasks).toHaveBeenCalledWith([{ id: ready.id, revision: ready.revision }], "done");
+  await waitFor(() => expect(screen.getByRole("status").textContent).toContain("已确认完成 1 项；跳过 1 项"));
+  const accepted = screen.getByRole("article", { name: ready.title });
+  expect(within(accepted).getByText("已由你确认完成")).toBeTruthy();
+  expect(accepted.closest('[data-kb-drop="done"]')).toBeTruthy();
+  expect(approval.closest('[data-kb-drop="review"]')).toBeTruthy();
+});
+
+it("can return a result for more work without completing or archiving", async () => {
+  const client = editableBoard(), baseline = snapshot("review");
+  const ready = { ...baseline.tasks[0]!, currentRun: { status: "completed" } as BoardTask["currentRun"] };
+  baseline.tasks = [ready];
+  client.board.mockResolvedValue(baseline);
+  client.changeTasks.mockResolvedValue({ changed: [{ ...ready, lane: "incomplete", revision: 2 }], skipped: [] });
+  connection.create.mockReturnValue(client);
+  render(<TaskBoard />); fireEvent.click(screen.getByRole("button", { name: "连接本机" }));
+  fireEvent.click(await screen.findByRole("button", { name: "退回未完成" }));
+  await waitFor(() => expect(screen.getByRole("status").textContent).toContain("已退回未完成 1 项"));
+  expect(client.changeTasks).toHaveBeenCalledWith([{ id: ready.id, revision: ready.revision }], "incomplete");
+  expect(client.startRun).not.toHaveBeenCalled();
+});
 
 it("refreshes a native workspace grant on its own card without waiting for a full board scan", async () => {
   const client = editableBoard(), initial = snapshot();

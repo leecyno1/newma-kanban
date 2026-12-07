@@ -24,6 +24,7 @@ export default {
       'tests/unit/local-board-host.test.tsx',
       'tests/unit/task-board-filters.test.tsx', 'tests/unit/task-result-notices.test.tsx',
       'tests/unit/model-picker.test.tsx', 'tests/unit/local-conversation-panel.test.tsx',
+      'tests/unit/statusline-history-page.test.tsx', 'tests/unit/task-proposal-import.test.tsx',
     ],
     maxWorkers: 2,
   },

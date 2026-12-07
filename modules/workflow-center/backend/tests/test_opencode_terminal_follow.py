@@ -28,8 +28,9 @@ def follow(tmp_path, monkeypatch):
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     catalog = Catalog(tmp_path, process_reader=lambda: [])
     store = TaskStore()
-    store.sync(catalog.refresh()["sessions"])
-    original, destination = (store.session_task("opencode:" + sid) for sid in ("ses_original", "ses_switched"))
+    cards = {row["nativeId"]: row for row in catalog.refresh()["sessions"]}
+    store.sync(list(cards.values()))
+    original, destination = (store.session_task(cards[sid]["id"]) for sid in ("ses_original", "ses_switched"))
     observation = {"nativeId": "ses_switched", "cwd": str(tmp_path), "observedAt": 10}
     events = SimpleNamespace(value=dict(observation))
     events.read = lambda **_: events.value
@@ -109,7 +110,7 @@ def test_opencode_follow_rejects_invalid_or_unavailable_foreground_without_movin
 
 def test_opencode_follow_requires_separate_target_workspace_authorization(follow):
     f = follow; f.targets["project"]["editable"] = False
-    source = {"sessionId": "opencode:ses_original", "tool": "opencode", "nativeId": "ses_original",
+    source = {"sessionId": f.original["sessionId"], "tool": "opencode", "nativeId": "ses_original",
         "workspace": f.observation["cwd"], "targetId": "project"}
     f.store.set_native_terminal_access(f.original["id"], f.original["revision"], source)
     payload = {**f.payload, "revision": f.original["revision"] + 1}
@@ -121,4 +122,4 @@ def test_opencode_follow_requires_separate_target_workspace_authorization(follow
     assert len(f.calls) == 1
     assert f.store.get(f.original["id"])["nativeTerminalAccess"] == source
     assert f.store.get(f.destination["id"])["nativeTerminalAccess"] == {**source,
-        "sessionId": "opencode:ses_switched", "nativeId": "ses_switched"}
+        "sessionId": f.destination["sessionId"], "nativeId": "ses_switched"}

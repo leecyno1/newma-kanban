@@ -6,6 +6,7 @@ import sqlite3
 from pathlib import Path
 from typing import Literal
 
+import httpx
 from fastapi import HTTPException, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
@@ -47,7 +48,64 @@ class LiveAcknowledgement(BaseModel):
     confirm: bool = False
 
 
+def source_live_completion_block(view):
+    if not isinstance(view, dict):
+        return "OpenCode 原会话状态暂不可核验"
+    if view.get("permissions") or view.get("pendingQuestions"):
+        return "OpenCode 原会话仍在等待审批或回答"
+    if view.get("pendingDelivery") or view.get("unconfirmedApprovals") or view.get("unconfirmedQuestions"):
+        return "OpenCode 投递或审批回执待核验"
+    if view.get("status") in ("busy", "retry"):
+        return "OpenCode 原会话仍在执行"
+    if (view.get("status") != "idle" or view.get("permissionsAvailable") is not True
+            or view.get("permissions") != [] or view.get("pendingQuestions") != 0
+            or view.get("pendingDelivery") is not False or view.get("unconfirmedApprovals") != []
+            or view.get("unconfirmedQuestions") != []):
+        return "OpenCode 原会话状态暂不可核验"
+    return ""
+
+
 def install_source_live_routes(app, source_live, catalog, store, targets, gate, *, file_access=False):
+    write_lock = asyncio.Lock()
+
+    def configured_workspace(card):
+        path = Path(card.get("cwd") or "")
+        if path.is_absolute():
+            workspace = path.resolve()
+            if any(target.get("workspace") and Path(target["workspace"]).resolve() == workspace for target in targets.values()):
+                return workspace
+
+    def bind(card, workspace):
+        try:
+            live = source_live.bind_store() if hasattr(source_live, "bind_store") else source_live
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+        except (OSError, sqlite3.Error):
+            raise HTTPException(503, "原会话或回执暂不可用，请核验后重试读取") from None
+        scope, native_id = card.get("storeScope"), card.get("nativeId")
+        if not isinstance(native_id, str) or not native_id:
+            raise HTTPException(409, "原会话身份已变化，请刷新后核验")
+        if scope is not None:
+            if (not re.fullmatch(r"[a-f0-9]{64}", scope) or card["id"] != f"opencode:store-{scope}:{native_id}"
+                    or scope != getattr(live, "store_scope", None)):
+                raise HTTPException(409, "原 OpenCode 服务与当前卡片的数据目录不匹配")
+        elif card["id"] != "opencode:" + native_id or getattr(live, "store_scope", None):
+            raise HTTPException(409, "原会话来源未核验")
+        return native_id, workspace, live
+
+    def completion_binding(task, card, snapshot):
+        if not (source_live and task.get("source") == "session" and task.get("tool") == "opencode"
+                and not task.get("nativeSource")):
+            return None
+        if not card or card.get("tool") != "opencode":
+            raise HTTPException(409, "OpenCode 原会话状态暂不可核验")
+        workspace = configured_workspace(card)
+        if workspace is None:
+            return None
+        if any(p.get("error") for p in snapshot.get("providers", []) if p.get("id") == "opencode"):
+            raise HTTPException(409, "OpenCode 原会话状态暂不可核验")
+        return (*bind(card, workspace), card.get("storeScope"))
+
     def resolve(task_id, revision=None):
         if not source_live:
             raise HTTPException(403, "当前服务未配置原 OpenCode 连接")
@@ -64,20 +122,45 @@ def install_source_live_routes(app, source_live, catalog, store, targets, gate, 
                 raise HTTPException(409, "原会话状态暂不可核验")
             card = next((row for row in snapshot["sessions"] if row.get("id") == task.get("sessionId")), None)
             if (not card or card.get("tool") != "opencode" or not isinstance(card.get("nativeId"), str)
-                    or card["id"] != "opencode:" + card["nativeId"] or not card.get("cwd")):
+                    or not card.get("cwd")):
                 raise HTTPException(409, "原会话身份已变化，请刷新后核验")
-            path = Path(card["cwd"])
-            if not path.is_absolute() or not any(target.get("workspace") and
-                    Path(target["workspace"]).resolve() == path.resolve() for target in targets.values()):
+            workspace = configured_workspace(card)
+            if workspace is None:
                 raise HTTPException(409, "原工程不在已配置的看板执行目录中")
-            return card["nativeId"], path.resolve()
+            return bind(card, workspace)
+
+    async def completion_block(binding):
+        session, workspace, live, _ = binding
+        try:
+            if not callable(getattr(live, "view", None)):
+                return "当前连接无法核验 OpenCode 实时状态"
+            if hasattr(live, "legacy_pending") and await asyncio.to_thread(live.legacy_pending, session, workspace):
+                return "旧版 OpenCode 投递回执待核验"
+            return source_live_completion_block(await live.view(session, workspace))
+        except (ValueError, OSError, sqlite3.Error, httpx.HTTPError):
+            return "OpenCode 原会话或回执暂不可核验"
+
+    async def modify(task_id, method, **kwargs):
+        async with write_lock:
+            return await invoke(task_id, method, **kwargs)
 
     async def invoke(task_id, method, *, revision=None, verify_after=False, include_target=False, **kwargs):
-        session, workspace = await asyncio.to_thread(resolve, task_id, revision)
+        session, workspace, live = await asyncio.to_thread(resolve, task_id, revision)
         try:
-            result = await getattr(source_live, method)(session, workspace, **kwargs)
-            if verify_after and await asyncio.to_thread(resolve, task_id, revision) != (session, workspace):
+            if not callable(getattr(live, method, None)):
+                raise HTTPException(503, "当前原端连接不支持此操作")
+            legacy_pending = False
+            if method in {"view", "send", "respond_permission", "respond_question"} and hasattr(live, "legacy_pending"):
+                legacy_pending = await asyncio.to_thread(live.legacy_pending, session, workspace)
+                if legacy_pending and revision is not None:
+                    raise HTTPException(409, "旧版存在来源未确定的操作回执，请在原端核验，暂不能继续投递")
+            result = await getattr(live, method)(session, workspace, **kwargs)
+            if verify_after and await asyncio.to_thread(resolve, task_id, revision) != (session, workspace, live):
                 raise HTTPException(409, "原会话身份已变化，请刷新后核验")
+            if "sessionId" in result and getattr(live, "store_scope", None):
+                result = {**result, "storeScope": live.store_scope}
+            if legacy_pending:
+                result = {**result, "legacyReviewToken": legacy_pending, "pendingDelivery": True}
             if include_target:
                 target_id = next((key for key, target in targets.items() if target.get("workspace")
                                   and Path(target["workspace"]).resolve() == workspace), None) if file_access else None
@@ -105,8 +188,6 @@ def install_source_live_routes(app, source_live, catalog, store, targets, gate, 
     @app.get(base + "/message-text")
     async def message_text(task_id: str, messageId: str = Query(pattern=r"^msg_[A-Za-z0-9_-]{1,250}$"),
                            cursor: str | None = Query(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")):
-        if source_live and not callable(getattr(source_live, "message_text", None)):
-            raise HTTPException(503, "原端正文读取暂不可用")
         result = await invoke(task_id, "message_text", message_id=messageId, text_cursor=cursor, verify_after=True)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
@@ -114,21 +195,19 @@ def install_source_live_routes(app, source_live, catalog, store, targets, gate, 
     async def tool_detail(task_id: str, messageId: str = Query(pattern=r"^msg_[A-Za-z0-9_-]{1,250}$"),
                           partId: str = Query(pattern=r"^[A-Za-z0-9_-]{1,200}$"), window: Literal["head", "tail"] = "tail",
                           cursor: str | None = Query(default=None, pattern=r"^[A-Za-z0-9_-]{1,128}$")):
-        if source_live and not callable(getattr(source_live, "tool_detail", None)):
-            raise HTTPException(503, "原端工具详情暂不可用")
         result = await invoke(task_id, "tool_detail", message_id=messageId, part_id=partId, output_window=window, output_cursor=cursor, verify_after=True)
         return JSONResponse(result, headers={"Cache-Control": "no-store"})
 
     @app.get(base + "/events")
     async def changes(task_id: str):
-        session, workspace = await asyncio.to_thread(resolve, task_id)
-        if not callable(getattr(source_live, "changes", None)):
+        session, workspace, live = await asyncio.to_thread(resolve, task_id)
+        if not callable(getattr(live, "changes", None)):
             raise HTTPException(503, "原端实时状态不可用")
         async def stream():
             queue = asyncio.Queue(maxsize=1)
             async def collect():
                 try:
-                    async for _ in source_live.changes(session, workspace):
+                    async for _ in live.changes(session, workspace):
                         if queue.full(): queue.get_nowait()
                         queue.put_nowait(True)
                 except asyncio.CancelledError:
@@ -147,7 +226,7 @@ def install_source_live_routes(app, source_live, catalog, store, targets, gate, 
                         current = await asyncio.to_thread(resolve, task_id)
                     except HTTPException:
                         break
-                    if current != (session, workspace):
+                    if current != (session, workspace, live):
                         break
                     if changed is False:
                         break
@@ -165,7 +244,7 @@ def install_source_live_routes(app, source_live, catalog, store, targets, gate, 
     async def send(task_id: str, payload: LiveMessage):
         if not payload.confirm:
             raise HTTPException(403, "请确认发送到所选原会话")
-        return await invoke(task_id, "send", revision=payload.revision, request_id=payload.requestId,
+        return await modify(task_id, "send", revision=payload.revision, request_id=payload.requestId,
                             text=payload.text, model=payload.model, confirm=True)
 
     @app.get(base + "/messages/{request_id}")
@@ -178,7 +257,7 @@ def install_source_live_routes(app, source_live, catalog, store, targets, gate, 
     async def permission(task_id: str, permission_id: str, payload: LivePermission):
         if not payload.confirm:
             raise HTTPException(403, "请确认原会话的本次审批")
-        return await invoke(task_id, "respond_permission", revision=payload.revision,
+        return await modify(task_id, "respond_permission", revision=payload.revision,
                             permission_id=permission_id, decision=payload.decision,
                             request_id=payload.requestId, review_token=payload.reviewToken, confirm=True)
 
@@ -186,14 +265,21 @@ def install_source_live_routes(app, source_live, catalog, store, targets, gate, 
     async def question(task_id: str, question_id: str, payload: LiveQuestion):
         if not payload.confirm:
             raise HTTPException(403, "请确认原会话的问题操作")
-        return await invoke(task_id, "respond_question", revision=payload.revision,
+        return await modify(task_id, "respond_question", revision=payload.revision,
                             question_id=question_id, answers=payload.answers, reject=payload.reject,
                             request_id=payload.requestId, review_token=payload.reviewToken, confirm=True)
 
     @app.post(base + "/unknown/{operation}/{target_id}/acknowledge")
-    async def acknowledge(task_id: str, operation: Literal["permission", "question"], target_id: str, payload: LiveAcknowledgement):
+    async def acknowledge(task_id: str, operation: Literal["permission", "question", "legacy"], target_id: str, payload: LiveAcknowledgement):
         if not payload.confirm:
             raise HTTPException(403, "请确认已在原端核验，并理解结果仍不确定")
-        return await invoke(task_id, "acknowledge_unknown", revision=payload.revision,
+        if operation == "legacy":
+            if not re.fullmatch(r"[a-f0-9]{64}", target_id):
+                raise HTTPException(409, "旧版回执身份不可核验")
+            return await modify(task_id, "acknowledge_legacy", revision=payload.revision,
+                                target_id=target_id, confirm=True)
+        return await modify(task_id, "acknowledge_unknown", revision=payload.revision,
                             operation=operation, target_id=target_id, confirm=True)
+
+    return write_lock, completion_binding, completion_block
 

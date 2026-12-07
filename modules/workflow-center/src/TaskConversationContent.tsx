@@ -1,7 +1,11 @@
 import { Activity, cloneElement, useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { Search, Maximize2, Minimize2, X, ChevronLeft, ChevronRight, ArrowDown, ArrowLeft, ArrowRight, ArrowLeftRight, ChevronUp, ChevronDown, Download, Plus, Ellipsis } from "lucide-react";
-import { type BoardTask, type LocalMessages, type ModelChoices, type SourceLiveView, type SourceLiveReceipt, type ReplyReceipt } from "./local-session-client";
-import { TASK_LANES, TOOL_NAMES, latestReply, canOrganize } from "./task-board-model";
+import { matchesOpenCodeReceipt, type BoardTask, type LocalMessages, type ModelChoices, type SourceLiveView, type SourceLiveReceipt, type ReplyReceipt } from "./local-session-client";
+import { TASK_LANES, TOOL_NAMES, latestReply, canOrganize, taskAttention, taskCompletionBlock, canReviewOpenCodeSource, isLegacyOpenCodeCard, isOpenCodeSourceOffline } from "./task-board-model";
+import { PortableSessionDraft } from "./PortableSessionDraft";
+import { DshMarkReview } from "./DshMarkReview";
+import { LegacySourceReview } from "./LegacySourceReview";
+import { DshTaskQuote } from "./DshTaskQuote";
 import { KanbanHandoff } from "./KanbanHandoff";
 import { TaskExecutionSurface } from "./TaskExecutionSurface";
 import type { NextTurnActions } from "./TaskExecution";
@@ -11,6 +15,7 @@ import { SourceProjectFiles } from "./SourceProjectFiles";
 import { StreamingConversationMarkdown } from "./ConversationMessage";
 import { createSourceMessageRenderer } from "./SourceConversationMessage";
 import { SourceConversationHistory } from "./SourceConversationHistory";
+import { ActivityTrace, sourceTraceSteps } from "./ActivityTrace";
 import { sourceMessageSearchText } from "./source-message-search";
 import { conversationSearchSelection } from "./conversation-search-selection";
 import { prepareConversationRenderer } from "./conversation-preload";
@@ -49,6 +54,8 @@ import { CodexLiveWatch } from "./CodexLiveWatch";
 import { dismissFocusedConversationLayer } from "./conversation-layer-dismiss";
 import { OriginalReplyReview } from "./OriginalReplyReview";
 import { TaskConversationExport } from "./TaskConversationExport";
+import { TaskProposalImport } from "./TaskProposalImport";
+import { editableProposalTask } from "./task-edit-proposal";
 import { TaskNewTask } from "./TaskNewTask";
 import { NativeTerminalSurface } from "./NativeTerminalSurface";
 import { prefersNativeConversation, setNativeConversationPreference } from "./conversation-view-preference";
@@ -60,7 +67,7 @@ import { useSearchComposition } from "./search-composition";
 const messageRecords = connectionRecords<LocalMessages>();
 
 function liveReceipt(result: SourceLiveReceipt, sid: string, requestId: string): ReplyReceipt {
-  if (!sid.startsWith("opencode:") || result.sessionId !== sid.slice("opencode:".length)
+  if (!matchesOpenCodeReceipt(sid, result)
       || !/^msg_[A-Za-z0-9_-]{1,250}$/.test(result.messageId)
       || !["delivered", "unconfirmed"].includes(result.status)) throw Error("原端回执与当前会话不一致，请核验");
   return { id: requestId, sessionId: sid, status: result.status, answer: "", error: "", sourceMessageId: result.messageId, sourceId: "opencode-live:" + sid };
@@ -83,6 +90,8 @@ export function TaskConversationContent(props: Props) {
 }
 
 function ConversationSurface({ task: incomingTask, client, close, adjacent, changed, organize, edit, notice, writing, available: connected = true, autoFocus = true, openWorkspace, initialSearch, onInitialSearchConsumed, panelExpansion, onAttentionChange, presentation = "dialog", openTask, tasks, historyTarget, surface, initialHistory }: Props) {
+  const [proposalTarget, setProposalTarget] = useState<string>();
+  const proposalKey = JSON.stringify([client.draftScope?.(), incomingTask?.id]);
   const navigatePlan = useConversationPlanNavigator();
   const active = surface.active, available = connected && active;
   const [resumedSearch] = useState(() => matchesSearchTransfer(client, incomingTask, initialSearch) ? initialSearch : undefined);
@@ -90,7 +99,8 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
   const [acceptedTask, setAcceptedTask] = useState<BoardTask>();
   const task = incomingTask && acceptedTask?.id === incomingTask.id && acceptedTask.revision > incomingTask.revision ? acceptedTask : incomingTask;
   const navigation = surface.navigation;
-  const preferredNativeTask = task?.sessionId && !task.nativeSource && prefersNativeConversation(client, task.id) ? task.id : undefined;
+  const sourceOffline = isOpenCodeSourceOffline(task);
+  const preferredNativeTask = !sourceOffline && task?.sessionId && !task.nativeSource && prefersNativeConversation(client, task.id) ? task.id : undefined;
   const [nativeTask, setNativeTask] = useState<string | undefined>(preferredNativeTask);
   const [nativeVisited, setNativeVisited] = useState<string | undefined>(preferredNativeTask);
   const [nativeOwner, setNativeOwner] = useState<string>();
@@ -202,13 +212,13 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
   const sourceSearch = useSearchComposition(query, value => { cancelOlderSearch(); setQuery(value); }, active && searchOpen && !nativeView && !!sid);
   const selectedSession = useRef(sid);
   selectedSession.current = sid;
-  const localDetail = received?.session.id === sid ? received : sid ? cache.get(sid) : undefined;
-  const session = (localDetail?.session.stateObservedAt || 0) > (task?.session?.stateObservedAt || 0) ? localDetail?.session : task?.session;
+  const localDetail = sourceOffline ? undefined : received?.session.id === sid ? received : sid ? cache.get(sid) : undefined;
+  const session = sourceOffline ? undefined : (localDetail?.session.stateObservedAt || 0) > (task?.session?.stateObservedAt || 0) ? localDetail?.session : task?.session;
   const [codexStops, setCodexStops] = useState<Record<string, { phase: "pending" | "requested" | "unknown"; error?: string }>>({});
   const codexStopFlights = useRef(new Set<string>());
   const codexStopKey = task && sid && session?.liveTurnId ? JSON.stringify([client.draftScope?.(), task.id, sid, session.liveTurnId]) : "";
   const codexStop = codexStopKey ? codexStops[codexStopKey] : undefined;
-  const liveMode = !!task && task.tool === "opencode" && task.source === "session" && !task.nativeSource && !!client.sourceLiveConfigured?.();
+  const liveMode = !sourceOffline && !!task && task.tool === "opencode" && task.source === "session" && !task.nativeSource && !!client.sourceLiveConfigured?.();
   const live = liveMode && liveState?.taskId === task?.id && liveState.sessionId === sid ? liveState.view : undefined;
   const liveHistoryCursor = live && liveState?.history.gap ? liveState.history.bridge?.cursor : live ? liveState?.history.cursor : null;
   const liveFresh = !!live && liveState?.fresh === true;
@@ -222,6 +232,10 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
   const ownReceipt = sourceComposer.receipt;
   const nativeReceipt = session?.lastReply;
   const receipt = task?.nativeSource ? undefined : latestReply(ownReceipt, nativeReceipt);
+  const completionTask = task && session ? { ...task, session: liveMode || !receipt ? session : { ...session, lastReply: receipt } } : task;
+  const completionBlock = completionTask && (taskCompletionBlock(completionTask)
+    || (sourceComposer.sending || sourceComposer.request || sourceComposer.recoveryBlocked || (live && !liveReady)
+      ? "请先核验原会话状态或投递结果" : undefined));
   const canInterruptCodex = !!task && !!sid && task.source === "session" && task.tool === "codex" && !task.nativeSource
     && task.disposition === "active" && session?.id === sid && session.liveCanInterrupt === true && !!session.liveTurnId
     && !nativeOwned && !nativeView && !adoptionHolds[task.id] && !sourceComposer.sending && receipt?.status !== "running" && typeof client.interruptCodexLive === "function";
@@ -262,6 +276,7 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
     return () => { window.clearTimeout(timer); controller.abort(); };
   }, [client, task?.id, sid, reviewLinkRequest, active]);
   const messages = useMemo(() => detail && detail.session.id === sid ? detail.messages : [], [detail, sid]);
+  const sourceTrace = useMemo(() => sourceTraceSteps(messages), [messages]);
   const liveHasTruncatedMessages = useMemo(() => !!live && !!liveState?.history.messages.some(message => message.truncated), [!!live, liveState?.history.messages]);
   const liveHasTools = useMemo(() => !!live && !!liveState?.history.messages.some(message => message.tools?.length), [!!live, liveState?.history.messages]);
   const hasReceipt = !!receipt;
@@ -1011,6 +1026,7 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
   useComposerPosition(composer, active && task && sid ? { owner: client, key: JSON.stringify(["source", task.id, sid]) } : undefined);
   useEffect(() => {
     if (!active || nativeView) return;
+    if (sid && sourceOffline) { cache.delete(sid); setDetail(undefined); return; }
     setDetail(sid ? cache.get(sid) : undefined);
     if (!task || !sid) return;
     const id = task.id;
@@ -1024,10 +1040,10 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
     }
     const fail = (message: string) => setReadErrors(old => ({ ...old, [id]: message }));
     return initialHistory ? initialHistory.claim(receive, fail) : observeConversationHistory(client, sid, receive, fail);
-  }, [task?.id, sid, client, receipt?.id, receipt?.status, nativeView, active, initialHistory]);
+  }, [task?.id, sid, client, receipt?.id, receipt?.status, nativeView, active, initialHistory, sourceOffline]);
 
   async function loadHistory(reload = false) {
-    if (!active || !task || !sid || historyRequest.current || (!reload && !detail?.nextCursor && !detail?.historyGap)) return;
+    if (!active || !task || !sid || sourceOffline || historyRequest.current || (!reload && !detail?.nextCursor && !detail?.historyGap)) return;
     const id = task.id, gap = reload ? undefined : detail?.historyGap, before = reload ? undefined : gap?.cursor || detail?.nextCursor || undefined;
     const sourceId = detail?.sourceId;
     const controller = new AbortController(); historyRequest.current = controller;
@@ -1375,11 +1391,19 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
         </span>}
         {task.nativeSource && <span>原会话 · 看板接续</span>}
         {task.branchSource && <><span>{task.branchSource.tool === "opencode" ? "OpenCode" : task.branchSource.tool === "claude" ? "Claude" : "Codex"} 分支</span>{openTask && <button onClick={() => openTask(task.branchSource!.taskId)} title={task.branchSource.title}>查看来源会话</button>}</>}
-        {(task.sessionId || task.currentRun) && <button disabled={!available || writing || !canOrganize(task) || task.disposition !== "active"} onClick={() => void organize([task], task.lane === "done" ? "incomplete" : "done")}>{task.lane === "done" ? "退回补充" : "确认完成"}</button>}
+        {task.lane === "done"
+          ? <button disabled={!available || writing || !canOrganize(task) || task.disposition !== "active"} onClick={() => void organize([task], "incomplete")}>退回补充</button>
+          : <button title={completionBlock} disabled={!available || writing || !!completionBlock} onClick={() => void organize([completionTask ?? task], "done")}>确认完成</button>}
+        {taskAttention(completionTask ?? task) === "result" && <button disabled={!available || writing || !canOrganize(task)} onClick={() => void organize([task], "incomplete")}>退回未完成</button>}
+        {task.source === "manual" && typeof client.editTask === "function" && <button disabled={!available || writing || !client.draftScope?.() || !editableProposalTask(task)}
+          aria-expanded={proposalTarget === proposalKey} onClick={() => setProposalTarget(proposalKey)}>导入 Agent 提案</button>}
         {!task.sessionId && edit && <button disabled={!available || writing || !canOrganize(task) || task.disposition !== "active"} onClick={() => edit(task)}>编辑需求</button>}
       </div>
-      <KanbanHandoff key={task.id} task={task} />
-      {sid && typeof client.agentTerminal === "function" && <div className="kb-agent-view-tabs" role="group" aria-label="会话视图">
+      {proposalTarget === proposalKey && active && <TaskProposalImport key={proposalKey} task={task} client={client} available={available && !writing}
+        close={() => setProposalTarget(undefined)} verified={row => { setAcceptedTask(row); void changed().catch(() => {}); }} />}
+      {available && <DshTaskQuote key={JSON.stringify([task.id, task.revision])} task={task} />}
+      {available && <KanbanHandoff key={JSON.stringify([task.id, task.session?.handoffScope])} task={task} />}
+      {sid && !sourceOffline && typeof client.agentTerminal === "function" && <div className="kb-agent-view-tabs" role="group" aria-label="会话视图">
         <button aria-pressed={!nativeView} onClick={() => { if (nativeView) { closeActions(true, false); chatFocus.current = document.activeElement; } else focusComposer(); setNativeConversationPreference(client, task.id, false); setNativeTask(undefined); }}>对话</button>
         <button aria-pressed={nativeView} onClick={() => { if (!nativeView) closeActions(true, false); setNativeConversationPreference(client, task.id, true); setNativeTask(task.id); setNativeVisited(task.id); setNativeFocus({ origin: document.activeElement }); }}>原生 CLI</button>
         {nativeOwned && <small>原生 CLI 占用 · 对话只读</small>}
@@ -1482,7 +1506,9 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
               <Activity mode={active && !nativeView ? "visible" : "hidden"}>
                 {/* One host boundary: Activity must not hide/show every historical article separately. */}
                 <div className="kb-source-messages">
-                  {detail?.session.id === sid ? <SourceConversationHistory key={detail.sourceId || sid} items={messageList} /> : <p className="kb-muted">{readErrors[task.id] || "正在读取原会话…"}</p>}
+                  {detail?.session.id === sid ? <SourceConversationHistory key={detail.sourceId || sid} items={messageList} /> : <p className="kb-muted">{sourceOffline ? (isLegacyOpenCodeCard(task) ? "旧卡未记录数据库，当前无法读取历史。可在下方核对来源。" : "此卡的 OpenCode 数据库未连接。请连接对应数据库后查看历史。") : readErrors[task.id] || "正在读取原会话…"}</p>}
+                  {detail?.session.id === sid && <ActivityTrace key={JSON.stringify([client.draftScope?.(), task.id, sid, detail.sourceId])} steps={sourceTrace}
+                    live={active && available && (liveMode ? liveFresh && (live?.status === "busy" || live?.status === "retry") : session?.status === "running")} />}
                 </div>
               </Activity>
             </FileReferenceProvider>
@@ -1504,6 +1530,9 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
       </div>
       {!sid && <div className="kb-execution-dock" aria-label="任务输入区" ref={setExecutionComposer} />}
       {sid && <div className="kb-composer">
+        {available && !writing && !nativeView && canReviewOpenCodeSource(task) && client.draftScope?.() &&
+          <LegacySourceReview key={JSON.stringify([client.draftScope(), task.id, task.revision])} client={client} original={task}
+            sourceDraft={sourceComposer} organize={organize} />}
         <div className="kb-model-line"><strong>{TOOL_NAMES[task.tool] || task.tool}</strong><span title="最近一次原会话记录的模型，不代表下次发送模型">历史模型：{session?.model || task.model || "未提供"}</span>
           {session && !nativeLiveReply && <div className="kb-model-picker"><span>下次发送模型</span><ModelPicker key={JSON.stringify([sid, session.replyMode || "resume"])} label="本次回复模型" maxLength={160} value={nextModel} allowCustom={!liveMode}
             selectionNote={session.replyMode === "live-start" ? "选择会影响原线程本轮及后续轮次" : undefined}
@@ -1549,6 +1578,12 @@ function ConversationSurface({ task: incomingTask, client, close, adjacent, chan
         {recall.search}
         {recall.notice}
         <ConversationComposerFooter key={task.id} active={active && !nativeView}
+          expandedChildren={task.source === "session" && client.draftScope?.() && <>
+            {!isLegacyOpenCodeCard(task) && <DshMarkReview key={JSON.stringify([client.draftScope(), task.id, sid])} client={client} task={task} organize={organize}
+              disabled={!available || writing || !!sourceComposer.request || sourceComposer.recoveryBlocked} />}
+            {available && !writing && <PortableSessionDraft key={JSON.stringify([client.draftScope(), task.id, sid, task.revision])}
+              task={task} client={client} composer={sourceComposer} />}
+          </>}
           hint={<>{!(liveMode ? liveReady : session?.replySupported) || receipt?.status === "running" ? "可先写草稿，不会自动发送" : sendShortcut.mode === "enter" ? "Enter 发送 · Shift+Enter 换行" : "⌘/Ctrl+Enter 发送 · Enter 换行"} · / 操作</>}
           actions={<>
           {recall.searchButton}

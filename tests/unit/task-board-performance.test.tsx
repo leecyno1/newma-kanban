@@ -67,7 +67,8 @@ it("keeps the matrix and selection stable until Chinese search is committed", as
   fireEvent.change(input, { target: { value: "renwu" } });
   expect((input as HTMLInputElement).value).toBe("renwu");
   expect(screen.getByRole("article", { name: "任务 49" })).toBe(card);
-  expect(screen.getAllByRole("article")).toHaveLength(11);
+  // 49, 149, 249, 349, 449, and 490–499 match the two independent terms.
+  expect(screen.getAllByRole("article")).toHaveLength(15);
   expect(screen.getByText("已选 1 项")).toBeTruthy();
   fireEvent.compositionEnd(input, { target: { value: "任务 499" } });
   expect(screen.getAllByRole("article")).toHaveLength(1);

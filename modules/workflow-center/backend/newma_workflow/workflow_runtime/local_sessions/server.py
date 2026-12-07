@@ -8,13 +8,14 @@ import time
 import sqlite3
 import subprocess
 from contextlib import aclosing, asynccontextmanager
+from datetime import date
 from pathlib import Path
 from typing import Annotated, Literal
 
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, field_validator
 
 from .catalog import Catalog
 from .transcripts import HistoryChanged
@@ -59,6 +60,30 @@ class TaskChange(BaseModel):
 
 class TaskEdit(TaskInput):
     revision: int = Field(ge=1)
+
+
+class TaskPriority(BaseModel):
+    model_config = {"extra": "forbid"}
+    important: StrictBool | None
+    urgent: StrictBool | None
+    complexity: Literal["simple", "complex"] | None
+    reason: str | None = Field(default=None, max_length=240, strict=True)
+    reviewOn: str | None = Field(default=None, pattern=r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$", strict=True)
+
+    @field_validator("reviewOn")
+    @classmethod
+    def validate_review_date(cls, value):
+        if value is not None:
+            date.fromisoformat(value)
+        return value
+
+
+class TaskPriorityEdit(BaseModel):
+    model_config = {"extra": "forbid"}
+    revision: int = Field(ge=1, strict=True)
+    priorityRevision: int | None = Field(default=None, ge=0, strict=True)
+    expectedWork: str | None = Field(default=None, strict=True)
+    priority: TaskPriority | None
 
 
 class ReviewUncommitted(BaseModel):
@@ -358,7 +383,8 @@ def create_app(frontend_dist: Path | None = None, *, catalog=None, replies=None,
         return {**row, "stateObservedAt": observed}
     install_agent_terminal_routes(app, agent_terminals)
     install_terminal_routes(app, terminal_manager, run_targets or {}, task_store, token, agent_access=agent_terminals, attachments=attachments)
-    install_source_live_routes(app, source_live, catalog, task_store, run_targets or {}, gate, file_access=bool(project_files))
+    source_write_lock, completion_binding, completion_block = install_source_live_routes(
+        app, source_live, catalog, task_store, run_targets or {}, gate, file_access=bool(project_files))
     install_codex_watch(app, catalog, task_store, token, gate, owned=agent_terminals.owned, allow_decisions=enable_replies)
 
     @app.middleware("http")
@@ -480,8 +506,16 @@ def create_app(frontend_dist: Path | None = None, *, catalog=None, replies=None,
             except ValueError as error:
                 raise HTTPException(409, str(error)) from None
 
-    @app.post("/api/local-sessions/tasks/batch")
-    def change_tasks(payload: TaskChange):
+    def apply_task_changes(payload, snapshot, completion_blocks=None):
+        return task_store.apply([target.model_dump() for target in payload.targets], payload.action, snapshot["sessions"],
+                                process_error=snapshot.get("processError", False), completion_blocks=completion_blocks)
+
+    def refresh_tasks():
+        snapshot = sessions()
+        task_store.sync(snapshot["sessions"])
+        return snapshot
+
+    def change_task_lanes(payload):
         with gate:
             if payload.action in {"archive", "trash"} and any(t.id in agent_terminals.active_tasks() for t in payload.targets):
                 raise HTTPException(409, "所选任务正在启动原生 CLI，请先核验")
@@ -489,10 +523,69 @@ def create_app(frontend_dist: Path | None = None, *, catalog=None, replies=None,
                 raise HTTPException(409, "所选任务仍有运行终端，请先在卡片内关闭终端")
             if runs and payload.action in {"archive", "trash"} and any(t.id in runs.background_tasks() for t in payload.targets):
                 raise HTTPException(409, "所选任务仍有原生后台命令，请先在卡片内停止后台命令")
-            snapshot = sessions()
-            task_store.sync(snapshot["sessions"])
-            return task_store.apply([t.model_dump() for t in payload.targets], payload.action, snapshot["sessions"],
-                                    process_error=snapshot.get("processError", False))
+            return apply_task_changes(payload, refresh_tasks())
+
+    def completion_sources(payload, snapshot):
+        by_session = {row["id"]: row for row in snapshot["sessions"]}
+        bindings, blocked = {}, {}
+        seen = set()
+        for target in payload.targets:
+            if target.id in seen:
+                continue
+            seen.add(target.id)
+            task = task_store.get(target.id)
+            if (not task or task["revision"] != target.revision or task["disposition"] != "active"
+                    or task["lane"] == "done" or (task.get("currentRun") or {}).get("status") in BLOCKED_RUNS):
+                continue
+            try:
+                binding = completion_binding(task, by_session.get(task.get("sessionId")), snapshot)
+            except HTTPException as error:
+                blocked[target.id] = error.detail
+                continue
+            if binding:
+                bindings[target.id] = binding
+        return bindings, blocked
+
+    def prepare_completion(payload):
+        with gate:
+            return completion_sources(payload, refresh_tasks())
+
+    def finish_completion(payload, checked, blocked):
+        with gate:
+            snapshot = refresh_tasks()
+            current, rejected = completion_sources(payload, snapshot)
+            blocked.update(rejected)
+            for task_id in current.keys() | checked.keys():
+                if current.get(task_id) != checked.get(task_id):
+                    blocked.setdefault(task_id, "OpenCode 原会话来源已变化，请刷新后重试")
+            return apply_task_changes(payload, snapshot, blocked)
+
+    @app.post("/api/local-sessions/tasks/batch")
+    async def change_tasks(payload: TaskChange):
+        if payload.action != "done" or not source_live:
+            return await asyncio.to_thread(change_task_lanes, payload)
+        async with source_write_lock:
+            bindings, blocked = await asyncio.to_thread(prepare_completion, payload)
+            if bindings:
+                limit = asyncio.Semaphore(8)
+
+                async def check(binding):
+                    async with limit:
+                        return await completion_block(binding)
+
+                checks = {task_id: asyncio.create_task(check(binding)) for task_id, binding in bindings.items()}
+                try:
+                    done, _ = await asyncio.wait(checks.values(), timeout=18)
+                    for task_id, check_task in checks.items():
+                        reason = check_task.result() if check_task in done else "OpenCode 实时核验超时，请刷新后重试"
+                        if reason:
+                            blocked[task_id] = reason
+                finally:
+                    for check_task in checks.values():
+                        if not check_task.done():
+                            check_task.cancel()
+                    await asyncio.gather(*checks.values(), return_exceptions=True)
+            return await asyncio.to_thread(finish_completion, payload, bindings, blocked)
 
     @app.get("/api/local-sessions/execution-options")
     def execution_options():
@@ -1564,6 +1657,28 @@ def create_app(frontend_dist: Path | None = None, *, catalog=None, replies=None,
             except ValueError as error:
                 raise HTTPException(409, str(error)) from None
 
+    @app.patch("/api/local-sessions/tasks/{task_id}/priority")
+    def edit_task_priority(task_id: str, payload: TaskPriorityEdit):
+        priority = payload.priority.model_dump() if payload.priority else None
+        if priority:
+            reason = (priority.pop("reason") or "").strip()
+            review_on = priority.pop("reviewOn")
+            if reason:
+                priority["reason"] = reason
+            if review_on:
+                priority["reviewOn"] = review_on
+        if priority and all(value is None for value in priority.values()):
+            priority = None
+        try:
+            work_check = {"expected_work": payload.expectedWork} if "expectedWork" in payload.model_fields_set else {}
+            result = task_store.set_priority(task_id, payload.revision, priority, priority_revision=payload.priorityRevision, **work_check)
+        except ValueError as error:
+            raise HTTPException(409, str(error)) from None
+        version = "revision" if payload.priorityRevision is None else "priorityRevision"
+        if result[version] != getattr(payload, version):
+            notify_tasks()
+        return result
+
     @app.get("/api/local-sessions/tasks/{task_id}")
     def task_detail(task_id: str):
         # TaskStore serializes its own reads. A saved managed task does not need
@@ -1659,6 +1774,30 @@ def create_app(frontend_dist: Path | None = None, *, catalog=None, replies=None,
         # A slow native model-list command must not block messages or board refresh.
         return model_choices.read(card, catalog.home)
 
+    @app.get("/api/local-sessions/statusline/{tool}/{native_id}")
+    def statusline_history(tool: Literal["codex", "claude"], native_id: str,
+                           scope: str = Query(pattern=r"^[0-9a-f]{64}$"),
+                           before: str | None = Query(default=None, max_length=2000), limit: int = Query(default=60, ge=1, le=100)):
+        from uuid import UUID
+
+        try:
+            if str(UUID(native_id)) != native_id:
+                raise ValueError
+        except ValueError:
+            raise HTTPException(422, "原会话标识无效") from None
+        with gate:
+            try:
+                result = catalog.statusline_history(tool, native_id, scope, before=before, limit=limit)
+            except HistoryChanged as error:
+                raise HTTPException(409, str(error)) from None
+            except ValueError as error:
+                raise HTTPException(422, str(error)) from None
+            except (OSError, RuntimeError, sqlite3.Error):
+                raise HTTPException(503, "原会话历史暂不可读") from None
+        if result is None:
+            raise HTTPException(404, "当前看板来源中没有可核对的会话，请检查会话目录和项目是否匹配")
+        return result
+
     @app.get("/api/local-sessions/{session_id}/messages")
     def messages(session_id: str, before: str | None = Query(default=None, max_length=2000), limit: int = Query(default=60, ge=1, le=100)):
         with gate:
@@ -1692,22 +1831,24 @@ def create_app(frontend_dist: Path | None = None, *, catalog=None, replies=None,
     message_updates = {}
 
     @app.get("/api/local-sessions/{session_id}/messages/events")
-    async def message_events(session_id: str):
-        # Validate before sending headers. A missing source is an HTTP error,
-        # not an empty conversation; all views of one source share one reader.
-        await asyncio.to_thread(messages, session_id, None, 60)
-        updates = message_updates.get(session_id)
+    async def message_events(session_id: str, limit: Literal["4", "60"] = "60"):
+        # Validate before sending headers. Full conversation and card-tail
+        # subscribers use different windows and share each matching reader.
+        count = int(limit)
+        await asyncio.to_thread(messages, session_id, None, count)
+        key = (session_id, limit)
+        updates = message_updates.get(key)
         if updates is None:
-            updates = BoardUpdates(lambda: messages(session_id, None, 60), interval=1, event="messages")
-            message_updates[session_id] = updates
+            updates = BoardUpdates(lambda: messages(session_id, None, count), interval=1, event="messages")
+            message_updates[key] = updates
 
         async def events():
             try:
                 async for event in updates.events():
                     yield event
             finally:
-                if not updates.listeners and message_updates.get(session_id) is updates:
-                    message_updates.pop(session_id, None)
+                if not updates.listeners and message_updates.get(key) is updates:
+                    message_updates.pop(key, None)
 
         return StreamingResponse(events(), media_type="text/event-stream", headers={"X-Accel-Buffering": "no"})
 

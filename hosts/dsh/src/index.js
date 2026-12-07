@@ -10,7 +10,10 @@
  * `dynamicCordisRunner` 要求用户在页面上逐次审批、定义也不跨重启保留，都不适合常驻侧栏。
  * 官方 dsh-superagent 原型同样用 `ctx.webServer.register` + 同源检查提供面板 API，这里照搬。
  */
+import manifest from '../package.json' with { type: 'json' }
 import { createRegistry } from './ir.js'
+import { createHash, randomUUID } from 'node:crypto'
+import { dirname, isAbsolute } from 'node:path'
 import { render, ensureMarkers } from './render.js'
 import * as qoderWrite from './adapters/qoder-write.js'
 import * as codexWrite from './adapters/codex-write.js'
@@ -26,13 +29,15 @@ import { HandoffSettings } from './settings.js'
 import { HandoffBoard } from './board.js'
 import { invalidateWalks } from './catalog.js'
 import { dshKanbanFrameUrl } from './kanban.js'
+import { advertisedScopes, resolveScopedSession, scopedResume } from './scoped-source.js'
 import { HandoffTransfers } from './transfers.js'
+import { isSessionUuid, matchesSessionFile } from './adapters/session-write.js'
 
 export const name = 'handoff'
 export const inject = ['tools', 'agents', 'sessionQuery', 'commands']
 
 /** 界面可调的端口方法；与 src/client.js 的 METHODS 必须一致。 */
-export const METHODS = ['list', 'read', 'import', 'push', 'resume', 'getSettings', 'setSettings', 'getBoard', 'setBoard', 'writeback', 'refresh', 'getKanban', 'getTransfers', 'receiveTransfer', 'returnTransfer']
+export const METHODS = ['list', 'read', 'import', 'push', 'resume', 'getSettings', 'setSettings', 'getBoard', 'setBoard', 'writeback', 'refresh', 'getKanban', 'getTransfers', 'receiveTransfer', 'receiveScopedTransfer', 'returnTransfer', 'verifyTransfer', 'resumeTransfer']
 
 /** 路由前缀；客户端按 `${ROUTE}/api/<method>` 请求。 */
 export const ROUTE = '/handoff'
@@ -173,17 +178,23 @@ export async function invoke(ctx, method, args, settings, board, transfers) {
   const a = args ?? {}
   switch (method) {
     case 'getTransfers': return transfers.list()
+    case 'verifyTransfer': return transfers.verify(a.id, receipt => inspectTransfer(ctx, receipt))
+    case 'resumeTransfer': return resumeTransfer(transfers, a.id, a.side)
+    case 'receiveScopedTransfer':
     case 'receiveTransfer': {
+      const scoped = method === 'receiveScopedTransfer'
+      if (scoped ? typeof a.scope !== 'string' || !/^[0-9a-f]{64}$/.test(a.scope) : a.scope !== undefined) throw new Error('无效的来源目录')
       if (!registry.get(a.source) || typeof a.id !== 'string' || !a.id || a.id.length > 256) throw new Error('无效的来源会话')
       return transfers.receive(a.source, a.id, a.title,
-        (_source, _id, prepared) => importPreparedSession(ctx, prepared), prepareImport)
+        (_source, _id, prepared) => importPreparedSession(ctx, prepared), (source, id) => prepareTransferImport(source, id, a.scope), a.scope)
     }
     case 'returnTransfer': {
       const row = transfers.list().find(item => item.id === a.id)
       if (row && ctx.agents.get(row.hostSessionId)?.status === 'running') throw new Error('宿主仍在执行，请完成或停止后交棒')
-      return transfers.giveBack(a.id, a.target, (sessionId, target) => pushTo(ctx, sessionId, target))
+      return transfers.giveBack(a.id, a.target, (_sessionId, _target, prepared) => prepared.write(),
+        (sessionId, target) => preparePush(ctx, sessionId, target))
     }
-    case 'getKanban': return { url: dshKanbanFrameUrl(settings.get().kanbanUrl, a.parentOrigin, a.tryDefault === true) }
+    case 'getKanban': return { pluginVersion: manifest.version, scopedStores: advertisedScopes(), url: dshKanbanFrameUrl(settings.get().kanbanUrl, a.parentOrigin, a.tryDefault === true) }
     case 'list': return await listSessions(a)
     case 'read': return await readSession(a)
     case 'resume': return await resumeCommand(a.source, a.id)
@@ -498,18 +509,29 @@ export async function importSession(ctx, source, id) {
 }
 
 /** Read and render the source before entering the durable host-write boundary. */
-async function prepareImport(source, id) {
-  const adapter = registry.get(source)
+async function prepareImport(source, id, scope) {
+  const scoped = scope && resolveScopedSession(source, id, scope)
+  const adapter = scoped?.adapter ?? registry.get(source)
   if (!adapter) throw new Error(`未知来源 ${source}`)
-  const ref = await findOne(adapter, id)
+  const ref = scoped || await findOne(adapter, id)
   const conv = await adapter.read(ref.path)
+  if (scoped && (conv.externalId !== id || !conv.turns.length || (source === 'codex' && conv.nativeId !== id))) throw new Error('未能核实来源会话及其正文')
   const events = ensureMarkers(render(conv))
   return { events, cwd: conv.projectDir ?? process.cwd(), turns: conv.turns.length }
 }
 
-async function importPreparedSession(ctx, { events, cwd, turns }) {
-  const { randomUUID } = await import('node:crypto')
+const messageId = event => event.data?.message?.id ?? (event.type === 'user/message' ? event.data?.id : undefined)
+const hashIds = ids => createHash('sha256').update(JSON.stringify(ids)).digest('hex')
+
+async function prepareTransferImport(source, id, scope) {
+  const prepared = await prepareImport(source, id, scope)
   const sessionId = `session-${randomUUID()}`
+  const ids = prepared.events.map(messageId).filter(Boolean)
+  const turn = prepared.events.at(-1)?.data?.turn
+  return { ...prepared, sessionId, receipt: { sessionId, turns: prepared.turns, count: ids.length, hash: hashIds(ids), turn } }
+}
+
+async function importPreparedSession(ctx, { events, cwd, turns, sessionId = `session-${randomUUID()}` }) {
   await ctx.agents.create({
     sessionId,
     seed: events,
@@ -528,10 +550,70 @@ const WRITERS = { qoder: qoderWrite, codex: codexWrite, claude: claudeWrite }
  * @param target 目标来源
  */
 export async function pushTo(ctx, sessionId, target) {
-  const writer = WRITERS[target]
+  return (await preparePush(ctx, sessionId, target)).write()
+}
+
+async function preparePush(ctx, sessionId, target) {
+  const writer = Object.hasOwn(WRITERS, target) && WRITERS[target]
   if (!writer) throw new Error(`不支持的写回目标 ${target}`)
   const { session, events } = await ctx.sessionQuery.readSession(sessionId)
   const conv = await readDshConversation(session, events)
-  const out = await writer.write(conv)
-  return { ...out, turns: conv.turns.length, readEvents: events.length }
+  const prepared = await writer.prepare(conv)
+  return {
+    receipt: { ...prepared.receipt, turns: conv.turns.length },
+    async write() { return { ...await prepared.write(), turns: conv.turns.length, readEvents: events.length } },
+  }
+}
+
+async function inspectTransfer(ctx, receipt) {
+  const sessionId = receipt.sessionId
+  if (receipt.kind === 'receive' && typeof sessionId === 'string' && sessionId.startsWith('session-')
+    && isSessionUuid(sessionId.slice('session-'.length)) && Number.isSafeInteger(receipt.count)
+    && receipt.count > 0 && Number.isInteger(receipt.turn)) {
+    // Query the current host's persisted session directly, never the title or the recent list.
+    let snapshot
+    try { snapshot = await ctx.sessionQuery.readSession(sessionId) }
+    catch { return null }
+    if (snapshot?.session?.id !== sessionId || !Array.isArray(snapshot.events)) return null
+    const ids = []
+    for (const event of snapshot.events) {
+      const id = messageId(event)
+      if (id) ids.push(id)
+      if (ids.length > receipt.count) break
+      if (ids.length === receipt.count && event.type === 'turn/end' && event.data?.turn === receipt.turn
+        && hashIds(ids) === receipt.hash) {
+        return { status: 'received', hostSessionId: sessionId, turns: receipt.turns }
+      }
+    }
+  }
+  if (receipt.kind === 'return' && Object.hasOwn(WRITERS, receipt.target)) {
+    const [root] = registry.get(receipt.target).roots()
+    if (await matchesSessionFile(receipt, root)) {
+      const { target, sessionId, path, turns } = receipt
+      return { status: 'returned', returned: { target, sessionId, path, turns } }
+    }
+  }
+  return null
+}
+
+async function resumeTransfer(transfers, id, side) {
+  const row = transfers.list().find(item => item.id === id)
+  if (!row) throw new Error('找不到交接记录')
+  const session = side === 'source' ? { source: row.source, id: row.sourceId }
+    : side === 'returned' && row.status !== 'unconfirmed' && row.returned
+      ? { source: row.returned.target, id: row.returned.sessionId } : null
+  if (!session) throw new Error('此记录没有可续聊的会话')
+  const { source, id: sessionId } = session
+  const valid = source === 'opencode' ? typeof sessionId === 'string' && /^ses_[a-zA-Z0-9_-]{1,250}$/.test(sessionId)
+    : Object.hasOwn(WRITERS, source) && isSessionUuid(sessionId)
+  if (!valid) throw new Error('此会话没有可用的续聊命令')
+  const adapter = registry.get(source)
+  const scoped = side === 'source' && row.scope !== undefined ? resolveScopedSession(source, sessionId, row.scope) : null
+  const ref = scoped ?? await findOne(adapter, sessionId)
+  if (typeof ref.projectDir !== 'string' || !isAbsolute(ref.projectDir) || /[\r\n\0]/.test(ref.projectDir)) throw new Error('无法确认会话的项目目录')
+  if (source === 'codex' || source === 'opencode') {
+    const store = scoped?.store ?? (source === 'codex' ? dirname(adapter.roots()[0]) : ref.path.slice(0, ref.path.lastIndexOf('#')))
+    return { command: scopedResume(source, sessionId, ref.projectDir, store) }
+  }
+  return { command: adapter.resumeCommand(sessionId, ref.projectDir) }
 }

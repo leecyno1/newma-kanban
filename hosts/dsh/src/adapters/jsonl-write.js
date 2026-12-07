@@ -4,9 +4,10 @@
  * 末尾 runtime-config + active-leaf。目录编码与目标 Agent 按 cwd 定位一致。
  */
 import { randomUUID } from 'node:crypto'
-import { mkdir, realpath, writeFile } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BLOCK } from '../ir.js'
+import { prepareSessionFile } from './session-write.js'
 
 /** cwd → 目录编码：逐字符把非 ASCII 字母数字换成 -（不折叠、不剥尾）。 */
 export function encodeDir(cwd) {
@@ -18,15 +19,18 @@ const iso = ms => new Date(ms).toISOString()
 /**
  * 造一个 jsonl 写入器。
  * @param {{root:string,model:string,version:string}} cfg
- * @returns {{write:(conv:object)=>Promise<{path:string,sessionId:string}>, encodeDir:(cwd:string)=>string}}
+ * @returns {{write:Function, prepare:Function, encodeDir:(cwd:string)=>string}}
  */
 export function createJsonlWriter(cfg) {
   async function write(conv) {
+    return (await prepare(conv)).write()
+  }
+
+  async function prepare(conv) {
     const cwd = conv.projectDir ?? process.cwd()
     const sessionId = randomUUID()
     const real = await realpath(cwd).catch(() => cwd)
     const dir = join(cfg.root, encodeDir(real))
-    await mkdir(dir, { recursive: true })
 
     const base = { sessionId, cwd, userType: 'external', entrypoint: 'cli', version: cfg.version, gitBranch: 'HEAD', isSidechain: false }
     const rows = [{ type: 'workspace-directories', sessionId, directories: [cwd] }]
@@ -72,9 +76,8 @@ export function createJsonlWriter(cfg) {
     rows.push({ type: 'active-leaf', sessionId, leafUuid: parent ?? randomUUID(), explicit: false, timestamp: Date.now() })
 
     const path = join(dir, `${sessionId}.jsonl`)
-    await writeFile(path, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
-    return { path, sessionId }
+    return prepareSessionFile(path, sessionId, real, rows.map(r => JSON.stringify(r)).join('\n') + '\n')
   }
 
-  return { write, encodeDir }
+  return { write, prepare, encodeDir }
 }

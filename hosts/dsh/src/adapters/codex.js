@@ -175,6 +175,7 @@ export const adapter = {
   },
 
   async read(path) {
+    let nativeId
     let projectDir
     let createdAt
     try { createdAt = (await stat(path)).birthtimeMs || undefined } catch {}
@@ -185,6 +186,7 @@ export const adapter = {
       const p = rec?.payload ?? rec
       if (!p) continue
       if (rec.type === 'session_meta' || (rec.id && rec.instructions && !rec.type)) {
+        nativeId = rec.payload?.id ?? rec.id
         projectDir = rec.payload?.cwd ?? rec.cwd
         const ts = rec.payload?.timestamp ?? rec.timestamp
         createdAt = ts ? Date.parse(ts) : undefined
@@ -247,7 +249,7 @@ export const adapter = {
           break
       }
     }
-    return { source: this.id, externalId: idOf(path), projectDir, createdAt, title, turns: dedupe(turns) }
+    return { source: this.id, externalId: idOf(path), nativeId, projectDir, createdAt, title, turns: dedupe(turns) }
   },
 }
 

@@ -9,10 +9,11 @@
  *   - 索引可以不写，Codex 首次 resume 时会自建
  */
 import { randomUUID } from 'node:crypto'
-import { mkdir, realpath, writeFile } from 'node:fs/promises'
+import { realpath } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { BLOCK } from '../ir.js'
+import { prepareSessionFile } from './session-write.js'
 
 const ROOT = () => join(homedir(), '.codex', 'sessions')
 
@@ -33,12 +34,15 @@ function layout(now) {
  * @returns {Promise<{ path: string, sessionId: string }>}
  */
 export async function write(conv) {
+  return (await prepare(conv)).write()
+}
+
+export async function prepare(conv) {
   const cwd = await realpath(conv.projectDir ?? process.cwd()).catch(() => conv.projectDir ?? process.cwd())
   const sessionId = randomUUID()
   const now = Date.now()
   const { dir, stem } = layout(now)
   const full = join(ROOT(), dir)
-  await mkdir(full, { recursive: true })
 
   const push = []
   push.push(
@@ -76,6 +80,5 @@ export async function write(conv) {
   }
 
   const path = join(full, `${stem}-${sessionId}.jsonl`)
-  await writeFile(path, push.join('\n') + '\n', { flag: 'wx' })
-  return { path, sessionId }
+  return prepareSessionFile(path, sessionId, cwd, push.join('\n') + '\n')
 }

@@ -1,23 +1,48 @@
+import { dshMarkKeys } from '../modules/workflow-center/src/dsh-mark-keys.mjs'
+
+function reviewCard(task) {
+  return {
+    id: task.id, revision: task.revision, sessionId: task.sessionId,
+    lane: task.lane, disposition: task.disposition, manualLane: !!task.manualLane,
+    mounted: task.session?.id === task.sessionId, adopted: !!task.nativeSource,
+  }
+}
+
 /** Preview only explicit DSH decisions. Never infer completion or execution from age. */
 export function planBoardMerge(board, tasks) {
+  // Use the identity persisted by the catalog, also present when the source is offline.
   const sessions = new Map()
+  const oldCards = []
   for (const task of tasks) {
-    if (!task.sessionId || task.nativeSource) continue
-    const nativeId = task.session?.nativeId || (task.sessionId.startsWith(task.tool + ':profile-') ? '' : task.sessionId.slice(task.tool.length + 1))
-    if (!nativeId) continue
-    const key = task.tool + ':' + nativeId
-    const matches = sessions.get(key) || []
-    matches.push(task); sessions.set(key, matches)
+    const key = task.sessionId
+    const keys = dshMarkKeys(task.tool, key)
+    if (!keys.length) continue
+    if (task.tool === 'opencode' && keys.length === 1) oldCards.push(task)
+    for (const lookup of keys) {
+      const matches = sessions.get(lookup) || []
+      matches.push(task)
+      sessions.set(lookup, matches)
+    }
   }
   const changes = [], conflicts = [], unmatched = [], names = []
   const keys = new Set([...Object.keys(board.lanes || {}), ...Object.keys(board.disposition || {}), ...Object.keys(board.names || {})])
   for (const key of keys) {
     const matches = sessions.get(key) || []
     if (!matches.length) { unmatched.push(key); continue }
-    if (matches.length !== 1) { conflicts.push({ key, reason: 'multiple-profiles' }); continue }
-    const task = matches[0], lane = board.lanes?.[key], disposition = board.disposition?.[key]
+    const lane = board.lanes?.[key], disposition = board.disposition?.[key], name = board.names?.[key]
+    const task = matches[0]
+    const unknownScope = key !== task.sessionId || (task.tool === 'opencode' && !key.startsWith('opencode:store-'))
+    if (matches.length !== 1 || unknownScope) {
+      conflicts.push({
+        key, reason: matches.length > 1 ? 'multiple-profiles' : 'source-scope-unverified',
+        incoming: { ...(lane && { lane }), ...(disposition && { disposition }), ...(name && { name }) },
+        candidates: matches.map(reviewCard),
+      })
+      continue
+    }
+    if (task.nativeSource) { unmatched.push(key); continue }
     const before = { id: task.id, revision: task.revision }
-    if (board.names?.[key] && board.names[key] !== task.title) names.push({ ...before, key, name: board.names[key], reason: 'needs-title-merge' })
+    if (name && name !== task.title) names.push({ ...before, key, name, reason: 'needs-title-merge' })
     if (task.running || ['submitting', 'queued', 'running', 'unconfirmed'].includes(task.currentRun?.status)) {
       conflicts.push({ key, reason: 'execution-not-settled' }); continue
     }
@@ -31,5 +56,9 @@ export function planBoardMerge(board, tasks) {
       else changes.push({ ...before, key, action: disposition })
     }
   }
-  return { mode: 'preview-only', changes, conflicts, unmatched, names }
+  const legacyCards = oldCards.map(task => ({
+    original: reviewCard(task),
+    candidates: sessions.get(task.sessionId).filter(row => row.sessionId !== task.sessionId).map(reviewCard),
+  }))
+  return { mode: 'preview-only', changes, conflicts, unmatched, names, legacyCards }
 }

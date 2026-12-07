@@ -135,7 +135,7 @@ function openingBoard() {
     h.calls.push(path);
     return path.startsWith('/api/sessions?')
       ? { active_profile: 'default', sessions: [{ session_id: 'original' }] }
-      : { session: { session_id: 'original' } };
+      : { session: { session_id: 'original', message_count: 2, messages: [] } };
   };
   h.event.data.type = 'newma:session-open-request';
   h.event.data.input = { sessionId: 'original', scope: 'default' };
@@ -150,10 +150,45 @@ test('opens the original session through native chat, with no prompt or new-sess
   h.handle(h.event); await settle();
   assert.deepEqual(h.opened.map(row => row.id), ['original']);
   assert.equal(h.opened[0].options.isCurrent(), true);
+  assert.equal(h.opened[0].options.prefetchedSessionData, undefined, 'metadata-only preflight cannot satisfy native history loading');
   assert.equal(h.replies[0].data.type, 'newma:session-open-result');
   assert.deepEqual(JSON.parse(JSON.stringify(h.replies[0].data.result)), { opened: true, sessionId: 'original', scope: 'default' });
   assert.ok(h.calls.every(path => path.startsWith('/api/session')));
   assert.equal(h.calls.length, 2);
+});
+
+test('rejects aggregate session or project indexes even when they name the active profile', async () => {
+  for (const aggregate of ['sessions', 'projects']) {
+    const h = setup();
+    h.context.api = async path => ({
+      sessions: [{ session_id: 'other-profile-session', profile: 'blue' }], projects: [],
+      active_profile: 'default', all_profiles: path.startsWith('/api/' + aggregate),
+    });
+    h.handle(h.event); await settle();
+    assert.equal(h.replies[0].data.ok, false);
+    assert.equal(h.replies[0].data.snapshot, undefined);
+  }
+  const h = openingBoard();
+  h.context.api = async path => path.startsWith('/api/sessions?')
+    ? { active_profile: 'default', all_profiles: true, sessions: [{ session_id: 'original' }] }
+    : { session: { session_id: 'original' } };
+  h.handle(h.event); await settle();
+  assert.equal(h.opened.length, 0);
+  assert.equal(h.replies[0].data.ok, false);
+});
+
+test('opens a scoped card when the host recognizes default as the active root profile alias', async () => {
+  const h = openingBoard();
+  h.context.S.activeProfile = 'named-root';
+  h.context._profileMatchesActiveProfile = (value, active) =>
+    active === 'named-root' && (value === 'default' || value === active);
+  h.handle(h.event); await settle();
+  assert.equal(h.replies[0].data.ok, true);
+  assert.equal(h.replies[0].data.result.scope, 'default');
+  h.event.data.input.scope = 'unrelated';
+  h.handle(h.event); await settle();
+  assert.equal(h.replies[1].data.ok, false);
+  assert.equal(h.opened.length, 1);
 });
 
 test('rejects extra prompts, stale scopes, hidden or foreign-source sessions', async () => {
@@ -222,4 +257,157 @@ test('native loader drops a board navigation closed while the original draft is 
   assert.deepEqual(context.S.messages, ['keep transcript']);
   assert.equal(context._loadingSessionId, null);
   assert.equal(await context.loadSession('another', { navigationGuard: () => false }), false);
+});
+
+test('new bindings can read immediately while late results cannot release or overwrite their pending read', async () => {
+  const { context, state, event, replies, handle } = setup()
+  const fetches = []
+  context.api = () => new Promise(resolve => fetches.push(resolve))
+  handle(event)
+  assert.equal(fetches.length, 2)
+  state.modOpenGeneration++
+  state.activeBinding = { ...state.activeBinding, workspaceId: 'next-workspace' }
+  const newer = { ...event, data: { ...event.data, ...state.activeBinding, requestId: 'next' } }
+  handle(newer)
+  assert.equal(fetches.length, 4)
+  for (const resolve of fetches.slice(0, 2)) resolve({ active_profile: 'default', sessions: [{ session_id: 'same', title: 'old' }] })
+  await settle()
+  assert.equal(replies.length, 0)
+  handle({ ...newer, data: { ...newer.data, requestId: 'duplicate-pending' } })
+  assert.equal(fetches.length, 4)
+  assert.equal(replies[0].data.ok, false)
+  for (const resolve of fetches.slice(2)) resolve({ active_profile: 'default', sessions: [{ session_id: 'same', title: 'new' }] })
+  await settle()
+  assert.equal(replies[1].data.snapshot.sessions[0].title, 'new')
+  assert.equal(replies[1].data.workspaceId, 'next-workspace')
+})
+
+test('a profile round trip cannot revive a prior list even with the same frame and session ID', async () => {
+  const { context, event, replies, handle } = setup()
+  const fetches = []
+  context.api = () => new Promise(resolve => fetches.push(resolve))
+  for (const [profile, requestId] of [['default', 'first'], ['alternate', 'away'], ['default', 'back']]) {
+    context.S.activeProfile = profile
+    handle({ ...event, data: { ...event.data, requestId } })
+  }
+  assert.equal(fetches.length, 6)
+  for (const [start, profile, title] of [[4, 'default', 'current'], [0, 'default', 'old'], [2, 'alternate', 'foreign']]) {
+    for (const resolve of fetches.slice(start, start + 2)) resolve({ active_profile: profile, sessions: [{ session_id: 'same', title }] })
+    await settle()
+  }
+  assert.equal(replies.length, 1)
+  assert.equal(replies[0].data.requestId, 'back')
+  assert.equal(replies[0].data.snapshot.sessions[0].title, 'current')
+})
+
+test('an old draft save cannot release a newer load of the same native ID', async () => {
+  const file = readFileSync(resolve(__dirname, '../static/sessions.js'), 'utf8');
+  const loader = file.slice(file.indexOf('async function loadSession(sid){'), file.indexOf('// Atomic handoff prefetches resolved model metadata'));
+  const saves = [];
+  const context = vm.createContext({
+    S: { session: { session_id: 'first' }, messages: ['original'], pendingFiles: [] }, window: {},
+    _loadingSessionId: null, _yoloEnabled: false,
+    _rearmActiveSessionStream() {}, stopApprovalPolling() {}, hideApprovalCard() {}, _updateYoloPill() {},
+    $: () => ({ value: 'draft' }), _saveComposerDraftNow: () => new Promise(resolve => saves.push(resolve)),
+  });
+  vm.runInContext(loader, context);
+  let current = 1;
+  const open = generation => context.loadSession('shared', { navigationGuard: () => current === generation });
+  const first = open(1);
+  current = 2;
+  const second = open(2);
+  saves[0](); await first;
+  assert.equal(context._loadingSessionId, 'shared');
+  current = 3; saves[1](); await second;
+  assert.equal(context._loadingSessionId, null);
+  assert.deepEqual(context.S.messages, ['original']);
+});
+
+test('a late native transcript cannot touch the current chat or its paging state', async () => {
+  const file = readFileSync(resolve(__dirname, '../static/sessions.js'), 'utf8');
+  const body = file.slice(file.indexOf('async function _ensureMessagesLoaded'), file.indexOf('function _messageComparableText'));
+  let release, current = true;
+  const context = vm.createContext({
+    S: { session: { session_id: 'same' }, messages: [] }, _loadingSessionId: 'same',
+    _prefetchedSessionMessageData: new Map(), _privateSessionDetailIds: new Set(),
+    _clearSameSessionForceReloadHint() { throw Error('changed paging state'); },
+    _fetchSessionMessagesForLoad: () => new Promise(resolve => { release = resolve; }),
+  });
+  vm.runInContext(body, context);
+  const pending = context._ensureMessagesLoaded('same', { navigationGuard: () => current });
+  current = false;
+  context.S.messages = ['second transcript'];
+  release({ session: { session_id: 'same', messages: [{ role: 'user', content: 'first transcript' }] } });
+  await pending;
+  assert.deepEqual(context.S.messages, ['second transcript']);
+});
+
+test('native profile switching invalidates pending opens even when it returns to the same profile', async () => {
+  const h = openingBoard(), pending = [];
+  const file = readFileSync(resolve(__dirname, '../static/sessions.js'), 'utf8');
+  const from = file.indexOf('let _profileSwitchListEmbargo = false;');
+  const to = file.indexOf('function animateNextSessionListRefresh', from);
+  h.context.window = h.context;
+  vm.runInContext(file.slice(from, to), h.context);
+  h.context.api = () => new Promise(r => pending.push(r));
+  h.handle(h.event);
+  h.context._setProfileSwitchListEmbargo(true);
+  h.handle({ ...h.event, data: { ...h.event.data, requestId: 'during-switch' } });
+  assert.equal(pending.length, 2);
+  h.context.S.activeProfile = 'alternate';
+  h.context._setProfileSwitchListEmbargo(false);
+  h.context._setProfileSwitchListEmbargo(true);
+  h.context.S.activeProfile = 'default';
+  h.context._setProfileSwitchListEmbargo(false);
+  pending[0]({ active_profile: 'default', sessions: [{ session_id: 'original' }] });
+  pending[1]({ session: { session_id: 'original' } });
+  await settle();
+  assert.equal(h.opened.length, 0);
+  assert.ok(h.replies.every(r => !r.data.ok));
+});
+
+test('native sidebar navigation during the board preflight keeps its selection', async () => {
+  const h = openingBoard(), pending = [];
+  let generation = 0;
+  h.context.sessionBoardNavigationGeneration = () => generation;
+  h.context.api = () => new Promise(r => pending.push(r));
+  h.handle(h.event);
+  generation++;
+  pending[0]({ active_profile: 'default', sessions: [{ session_id: 'original' }] });
+  pending[1]({ session: { session_id: 'original' } });
+  await settle();
+  assert.equal(h.opened.length, 0);
+  assert.equal(h.replies[0].data.error, 'stale');
+});
+
+test('native history prefetch verifies the returned session, profile and visibility before switching', async () => {
+  const source = readFileSync(resolve(__dirname, '../static/desk_collaboration.js'), 'utf8');
+  const start = source.indexOf('  async function openBoardSession(');
+  const body = source.slice(start, source.indexOf('  function postAgentMessage(', start));
+  const h = setup(), loaded = [];
+  const target = { session_id: 'same', title: 'Synthetic', profile: 'default', messages: [] };
+  let detail = target, previous = null;
+  const root = {
+    location: h.context.location, NewmaSessionBoard: h.context.NewmaSessionBoard,
+    _profileMatchesActiveProfile: (a,b) => a === b,
+    _fetchSessionMessagesForLoad: async () => ({ session: detail }),
+    loadSession: async (id, options) => { loaded.push(options); return true; },
+  };
+  const context = vm.createContext({ root, state: { ...h.state, mods: [] },
+    appState: () => ({ session: previous }), activeProfileName: () => 'default',
+    currentSessionId: () => 'same', openAgentDraft() {}, renderSourceCard() {},
+  });
+  vm.runInContext(body, context);
+  const open = () => context.openBoardSession('same', { isCurrent: () => true });
+  for (const change of [{session_id:'other'},{profile:'another'},{archived:true},{messages:null}]) {
+    detail={...target,...change};
+    assert.equal(await open(), false);
+  }
+  detail=target; previous={session_id:'same',profile:'another'};
+  assert.equal(await open(), false);
+  assert.equal(loaded.length, 0);
+  previous=null;
+  assert.equal(await open(), true);
+  assert.equal(loaded[0].prefetchedSessionData.session, target);
+  assert.equal(loaded[0].refreshLiveHistory, true);
 });

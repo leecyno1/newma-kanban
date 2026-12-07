@@ -20,6 +20,10 @@ from .session_titles import display_title, task_preview
 TOOLS = {"codex": "Codex", "claude": "Claude Code", "qoder": "Qoder",
          "hermes": "Hermes", "opencode": "OpenCode", "openclaw": "OpenClaw"}
 BINARIES = {"qoder": "qodercli"}
+QODER_ACTIVITY_WINDOW_SECONDS = 120
+QODER_INTERRUPTION_TEXT = {"[Request interrupted by user]", "[Request interrupted by user for tool use]"}
+QODER_RECORD_ID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+QODER_MESSAGE_ID = re.compile(r"[A-Za-z0-9_-]{8,256}")
 
 
 def codex_source_root(home, environment):
@@ -28,6 +32,16 @@ def codex_source_root(home, environment):
     if not root.is_absolute():
         raise ValueError("CODEX_HOME 必须使用绝对路径")
     return root
+
+
+def opencode_database(root):
+    return next((root / name for name in ("opencode.db", "opencode-local.db") if (root / name).is_file()), None)
+
+
+def opencode_store_scope(db):
+    return hashlib.sha256(os.fsencode(Path(db).resolve())).hexdigest()
+
+
 def iso(value):
     if isinstance(value, (float, int)):
         return datetime.fromtimestamp(value / 1000 if value > 10**11 else value, timezone.utc).isoformat()
@@ -66,6 +80,66 @@ def text_content(value):
     return ""
 
 
+def qoder_tail_state(rows, session_id):
+    """Return the latest main state, activity timestamp and verified result ID."""
+    state = ("unknown", None, None)
+    seen_results = set()
+    for row in rows:
+        role = row.get("type")
+        if (role not in ("user", "assistant") or row.get("sessionId", session_id) != session_id
+                or any(row.get(flag) for flag in ("isMeta", "isSidechain", "agentId", "isCompactSummary", "isCompactionPrefix"))):
+            continue
+        message = row.get("message")
+        if not isinstance(message, dict):
+            continue
+        if row.get("isApiErrorMessage") or message.get("model") == "<synthetic>":
+            state = ("unknown", None, None)
+            continue
+        content = message.get("content")
+        stop = message.get("stop_reason")
+        if role == "assistant" and stop in ("end_turn", "stop_sequence"):
+            record_id = row.get("uuid")
+            message_id = message.get("id")
+            identified = (row.get("sessionId") == session_id and isinstance(record_id, str)
+                          and QODER_RECORD_ID.fullmatch(record_id) and isinstance(message_id, str)
+                          and QODER_MESSAGE_ID.fullmatch(message_id))
+            if not identified:
+                state = ("idle", None, None)
+            elif message_id not in seen_results:
+                seen_results.add(message_id)
+                state = ("idle", None, message_id)
+            continue
+        if role == "user" and text_content(content).strip() in QODER_INTERRUPTION_TEXT:
+            state = ("interrupted", None, None)
+            continue
+        blocks = set()
+        if isinstance(content, list):
+            blocks = {part["type"] for part in content if isinstance(part, dict) and isinstance(part.get("type"), str)}
+        if isinstance(content, str) and content.strip():
+            blocks.add("text")
+        if role == "user":
+            active = bool(blocks & {"text", "image", "tool_result"})
+        else:
+            active = (stop is None and bool(blocks & {"text", "thinking", "tool_use"})) or (
+                stop == "tool_use" and "tool_use" in blocks)
+        if active and row.get("sessionId") == session_id:
+            state = ("inProgress", row.get("timestamp"), None)
+        else:
+            state = ("unknown", None, None)
+    return state
+
+
+def qoder_event_age(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        event = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        age = time.time() - event.timestamp() if event.tzinfo is not None else None
+        return age if age is not None and age >= -5 else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def query(path: Path, sql: str, params=()):
     with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1)) as db:
         db.row_factory = sqlite3.Row
@@ -83,37 +157,58 @@ def executable(tool, home):
     return shutil.which(name)
 
 
+def _direct_tool(name):
+    return next((tool for tool in TOOLS if name == BINARIES.get(tool, tool)
+                 or (tool == "hermes" and name == "hermes-acp")
+                 or (tool == "qoder" and name.startswith("qodercli-"))), None)
+
+
 def processes():
-    """Inspect process identities, not their environment or terminal contents."""
-    output = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=3, check=True)
+    """Use OS executable names; a displayed command line can contain unquoted path spaces."""
+    if os.name == "nt":
+        raise OSError("Windows 原生进程归属尚不可核验")
+    listing = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=3, check=True)
+    candidates = {}
+    for line in listing.stdout.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) != 2 or not fields[0].isdigit():
+            continue
+        executable = fields[1]
+        name = Path(executable).name
+        tool = _direct_tool(name)
+        if tool or name == "node" or name.lower().startswith("python"):
+            candidates[int(fields[0])] = (executable, tool)
+    if not candidates:
+        return []
+    pids = ",".join(map(str, candidates))
+    commands = subprocess.run(["ps", "-p", pids, "-o", "pid=,command="], capture_output=True, text=True, timeout=3, check=True)
     found = []
-    for line in output.stdout.splitlines():
-        parts = line.strip().split(None, 1)
-        if len(parts) != 2:
+    for line in commands.stdout.splitlines():
+        fields = line.strip().split(None, 1)
+        if len(fields) != 2 or not fields[0].isdigit():
             continue
-        # The exact parser below only recognizes these executable families.
-        # Avoid shell-tokenizing unrelated desktop processes and their arguments.
-        command = parts[1].lower()
-        if not any(marker in command for marker in (*TOOLS, "node", "python")):
+        pid = int(fields[0])
+        if pid not in candidates:
             continue
-        try:
-            args = shlex.split(parts[1])
-        except ValueError:
-            continue
-        if not args:
-            continue
-        name = Path(args[0]).name.lower()
-        tool = next((key for key in TOOLS if name == BINARIES.get(key, key)
-                     or (key == "hermes" and name == "hermes-acp")
-                     or (key == "qoder" and name.startswith("qodercli-"))), None)
-        if not tool and (name == "node" or name.startswith("python")) and len(args) > 1:
-            script = " ".join(args[1:20])
-            tool = next((key for key, marker in [("claude", "@anthropic-ai/claude-code"),
-                        ("hermes", "/bin/hermes"), ("hermes", "/hermes-agent"), ("openclaw", "/openclaw/"), ("opencode", "/opencode/")]
-                        if marker in script), None)
+        executable, tool = candidates[pid]
+        command = fields[1]
         if tool:
-            found.append({"pid": int(parts[0]), "tool": tool, "cwd": "",
-                          "server": "app-server" in args})
+            server = tool == "codex" and "app-server" in command.split()
+        else:
+            try:
+                args = shlex.split(command.removeprefix(executable + " "))
+            except ValueError:
+                continue
+            script = " ".join(args[:20])
+            # Some interpreter launchers set argv[0] to their CLI name.
+            tool = _direct_tool(Path(args[0]).name) if args and not command.startswith(executable + " ") else None
+            if not tool:
+                tool = next((key for key, marker in [("claude", "@anthropic-ai/claude-code"),
+                            ("hermes", "/bin/hermes"), ("hermes", "/hermes-agent"), ("openclaw", "/openclaw/"), ("opencode", "/opencode/")]
+                            if marker in script), None)
+            server = tool == "codex" and "app-server" in args
+        if tool:
+            found.append({"pid": pid, "tool": tool, "cwd": "", "server": server})
     if found:
         result = subprocess.run(["lsof", "-a", "-p", ",".join(str(p["pid"]) for p in found),
                                  "-d", "cwd", "-Fn"], capture_output=True, text=True, timeout=4)
@@ -131,12 +226,19 @@ class Catalog:
     def __init__(self, home: Path | None = None, process_reader=processes, *, codex_live=None, opencode_root=None, codex_root=None):
         self.home = home or Path.home()
         self.codex_root = Path(codex_root) if codex_root is not None else codex_source_root(self.home, os.environ if home is None else {})
+        # This setting is only for the read-only status bar route. Main board
+        # task and reply identities cannot be moved to another Claude store.
+        claude_config = os.environ.get("CLAUDE_CONFIG_DIR") if home is None else None
+        self._statusline_claude_root = Path(claude_config) if claude_config else self.home / ".claude"
         if not self.codex_root.is_absolute():
             raise ValueError("Codex 数据目录必须使用绝对路径")
         root = self.codex_root.resolve()
         default_root = (self.home / ".codex").resolve()
         self.codex_profile = hashlib.blake2s(os.fsencode(str(root)), digest_size=12).hexdigest() if root != default_root else None
-        self.opencode_root = Path(opencode_root) if opencode_root is not None else self.home / ".local/share/opencode"
+        data_home = Path(os.environ.get("XDG_DATA_HOME", "")) if home is None else Path()
+        self.opencode_root = Path(opencode_root) if opencode_root is not None else (
+            data_home / "opencode" if data_home.is_absolute() else self.home / ".local/share/opencode")
+        self.codex_scope = hashlib.sha256(os.fsencode(root)).hexdigest() if self.codex_profile else None
         self.process_reader = process_reader
         self.records = {}
         self._jsonl_summaries = {}
@@ -144,11 +246,14 @@ class Catalog:
         self.process_error = False
         self.codex_live = codex_live
 
-    def card(self, tool, native_id, title, cwd, updated, *, path=None, db=None, model="", pinned=False, native_source="", preview=""):
+    def card(self, tool, native_id, title, cwd, updated, *, path=None, db=None, model="", pinned=False, native_source="", preview="", store_scope=None):
         key = f"{tool}:profile-{self.codex_profile}:{native_id}" if tool == "codex" and self.codex_profile else f"{tool}:{native_id}"
         profile_scoped = tool == "codex" and bool(self.codex_profile)
         resume = shlex.join([BINARIES.get(tool, tool), "resume" if tool == "codex" else "--resume", str(native_id)]) if tool in ("codex", "claude", "qoder", "hermes") else ""
         if tool == "opencode":
+            if db:
+                store_scope = store_scope or opencode_store_scope(db)
+                key = f"opencode:store-{store_scope}:{native_id}"
             default_data = Path(self.home) / ".local/share"
             profile_scoped = self.opencode_root.resolve() != (default_data / "opencode").resolve()
             configured_data = os.environ.get("XDG_DATA_HOME")
@@ -164,8 +269,16 @@ class Catalog:
                "active": False, "pinned": bool(pinned), "url": f"codex://threads/{native_id}" if tool == "codex" else "",
                "replySupported": False, "replyReason": "该工具暂未接通可靠的原地回复接口",
                "resumeCommand": resume}
+        if store_scope:
+            row["storeScope"] = store_scope
         if profile_scoped:
             row["profileScoped"] = True
+            if tool == "codex":
+                row["handoffScope"] = self.codex_scope
+                row["url"] = ""  # The desktop deep link cannot select a Codex profile.
+                row["resumeCommand"] = shlex.join(["env", f"CODEX_HOME={self.codex_root.resolve()}", "codex", "resume", str(native_id)])
+            elif db and Path(db).resolve() == self.opencode_root.resolve() / Path(db).name:
+                row["handoffScope"] = store_scope
         self.records[key] = {"card": row, "path": path, "db": db, "source": native_source}
         return row
 
@@ -297,7 +410,7 @@ class Catalog:
                 summary = cached[1]
             else:
                 head = json_lines(path, budget=32768)
-                tail = json_lines(path, tail=True, budget=32768)
+                tail = json_lines(path, tail=True, budget=262144 if tool == "qoder" else 32768)
                 meta = next((r for r in head if r.get("cwd") and r.get("sessionId")), {})
                 sid = meta.get("sessionId", path.stem)
                 if not re.fullmatch(r"[\w-]+", sid):
@@ -314,18 +427,35 @@ class Catalog:
                                       fallback=f"{Path(meta.get('cwd') or '').name or TOOLS[tool]} · 未命名任务")
                 model = next((r.get("model") or r.get("message", {}).get("model") for r in reversed(tail)
                               if r.get("model") or r.get("message", {}).get("model")), "")
-                last = next((r for r in reversed(tail) if r.get("type") in ("user", "assistant") and not r.get("isMeta")), {})
                 summary = {"sid": sid, "title": str(title)[:180] if title else None, "preview": task_preview(prompt), "cwd": meta.get("cwd"),
-                           "model": model, "source": meta.get("entrypoint", ""),
-                           "ended": last.get("type") == "assistant" and last.get("message", {}).get("stop_reason") in ("end_turn", "stop_sequence")}
+                           "model": model, "source": meta.get("entrypoint", ""), "activity": None}
+                if tool == "qoder":
+                    summary["state"], summary["activity"], summary["resultId"] = qoder_tail_state(tail, sid)
+                else:
+                    last = next((r for r in reversed(tail) if r.get("type") in ("user", "assistant") and not r.get("isMeta")), {})
+                    ended = last.get("type") == "assistant" and last.get("message", {}).get("stop_reason") in ("end_turn", "stop_sequence")
+                    summary["state"] = "idle" if ended else "unknown"
             # Cache bounded metadata and request preview, not full dialogs or live ownership.
             summaries[path] = (stamp, summary)
             if native_id is not None and summary["sid"] != native_id:
                 continue
             card = self.card(tool, summary["sid"], summary["title"], summary["cwd"], stat.st_mtime,
                              path=path, model=summary["model"], native_source=summary["source"], preview=summary["preview"])
-            if summary["ended"]:
+            state = summary["state"]
+            if state == "idle":
                 card.update(status="idle", statusReason="上次对话轮次已结束（历史记录，不代表实时在线）")
+                if tool == "qoder":
+                    card["lastTurnStatus"] = "completed"
+                    if summary.get("resultId"):
+                        card["lastTurnId"] = summary["resultId"]
+            elif state == "inProgress":
+                age = qoder_event_age(summary["activity"])
+                if age is not None and age < QODER_ACTIVITY_WINDOW_SECONDS:
+                    card.update(status="running", active=True, statusReason="Qoder 原生轮次进行中，最近2分钟有会话事件")
+                elif age is not None:
+                    card.update(lastActivityAt=summary["activity"], statusReason="Qoder 轮次尚无结束记录，运行状态待核验")
+            elif state == "interrupted":
+                card.update(status="idle", lastTurnStatus="interrupted", statusReason="Qoder 原生轮次已中断")
         self._jsonl_summaries[tool] = summaries
 
     def _hermes(self, native_id=None):
@@ -340,13 +470,14 @@ class Catalog:
 
     def _opencode(self, native_id=None):
         root = self.opencode_root
-        db = next((root / name for name in ("opencode.db", "opencode-local.db") if (root / name).is_file()), None)
+        db = opencode_database(root)
         if db is None:
             return
+        scope = opencode_store_scope(db)
         sql = "SELECT id,title,directory,time_updated FROM session WHERE time_archived IS NULL AND parent_id IS NULL"
         rows = query(db, sql + " AND id=?", (native_id,)) if native_id is not None else query(db, sql + " ORDER BY time_updated DESC")
         for row in rows:
-            self.card("opencode", row["id"], row["title"], row["directory"], row["time_updated"], db=db)
+            self.card("opencode", row["id"], row["title"], row["directory"], row["time_updated"], db=db, store_scope=scope)
 
     def _openclaw(self, native_id=None, *, index=None):
         indexes = [index] if index is not None else (self.home / ".openclaw/agents").glob("*/sessions/sessions.json")
@@ -473,6 +604,8 @@ class Catalog:
                         record["card"].update(active=True, statusReason="Hermes 有会话所有者；未提供任务运行状态")
             except (OSError, ValueError):
                 pass
+        codex_server = any(p["tool"] == "codex" and p.get("server") for p in self.processes)
+        unknown_project = {p.get("pid") for p in self.processes if p.get("server") or not p.get("cwd")}
         resolved_paths = {}
         for record in records.values():
             row = record["card"]
@@ -480,10 +613,17 @@ class Catalog:
             row["ownerDetected"] = bool(busy)
             if row["tool"] == "hermes":
                 row["replyReason"] = "当前 Hermes 运行端未提供原会话投递接口，请在原窗口回复；看板不会绕过审批"
+            unverified_codex = row["tool"] == "codex" and codex_server and not row["active"]
+            if unverified_codex and not self.conflict(row, resolved_paths, ignored_pids=unknown_project):
+                row["ownerUnverified"] = True
+            else:
+                row.pop("ownerUnverified", None)
             if busy and not row["active"] and row["status"] == "unknown":
-                row["statusReason"] = "同项目有工具进程；尚不能精确对应此会话"
+                row["statusReason"] = ("检测到 Codex 后台服务，此会话的占用情况待核验" if unverified_codex
+                                       else "同项目有工具进程；尚不能精确对应此会话")
             if row["tool"] in ("codex", "claude", "qoder"):
                 row["replyReason"] = ("进程状态不可读，暂不续聊" if self.process_error else
+                    "请在原 Codex 窗口核验会话，或连接该窗口的本机接口" if unverified_codex else
                     "会话/同项目仍由原工具占用，请先在原窗口处理" if busy or row["active"] else
                     "CLI 未安装" if not binaries[row["tool"]] else
                     "原项目目录不存在" if not Path(row["cwd"]).is_dir() or not row["cwd"] else
@@ -505,6 +645,46 @@ class Catalog:
         if not hasattr(self, "_transcripts"):
             self._transcripts = TranscriptReader()
         return self._transcripts.page(self.records[key], before=before, limit=limit, tool_boundary=tool_boundary)
+
+    def statusline_history(self, tool, native_id, scope, *, before=None, limit=60):
+        from .transcripts import TranscriptReader
+
+        # A deep link never changes the connected catalog's source or records.
+        source = Catalog(self.home, codex_root=self.codex_root)
+        if tool == "codex":
+            store = self.codex_root.resolve()
+            source._codex(native_id)
+        else:
+            if not self._statusline_claude_root.is_absolute():
+                raise ValueError("CLAUDE_CONFIG_DIR 必须使用绝对路径")
+            root = (self._statusline_claude_root / "projects").resolve()
+            paths = list(root.glob(f"*/{native_id}.jsonl"))
+            if len(paths) != 1:
+                return None
+            path = paths[0]
+            store = path.resolve()
+            if store != path or not store.is_file():
+                return None
+            source._jsonl(tool, path=path, native_id=native_id)
+        if len(source.records) != 1:
+            return None
+        record = next(iter(source.records.values()))
+        card = record["card"]
+        cwd = Path(card["cwd"])
+        if not cwd.is_absolute():
+            return None
+        key = b"\0".join((tool.encode(), os.fsencode(store), os.fsencode(cwd.resolve())))
+        if hashlib.sha256(key).hexdigest() != scope:
+            return None
+
+        if not hasattr(self, "_statusline_transcripts"):
+            self._statusline_transcripts = TranscriptReader()
+        page = self._statusline_transcripts.page(record, before=before, limit=limit)
+        note = page["historyNote"] if page["sourceId"] == "unavailable" else "这一页没有可显示的对话正文。"
+        return {"title": card["title"], "toolName": card["toolName"], "messages": [
+            {key: row[key] for key in ("role", "text", "truncated") if key in row}
+            for row in page["messages"] if row["text"]
+        ], "nextCursor": page["nextCursor"], "historyNote": note}
 
     def tool_detail(self, key, message_id, part_id, *, boundary='', output_window='tail', output_cursor=None):
         if not hasattr(self, '_transcripts'):

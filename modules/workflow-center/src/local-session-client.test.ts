@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createLocalSessionClient, filterLocalSessions, LocalSessionError, type LocalSession, type ProjectDocument } from "./local-session-client";
+import { createLocalSessionClient, matchesOpenCodeReceipt, filterLocalSessions, LocalSessionError, type LocalSession, type ProjectDocument } from "./local-session-client";
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -654,8 +654,23 @@ describe("local session selection", () => {
     expect(filterLocalSessions(rows, "/projects/a", "claude", "all").map(r => r.id)).toEqual(["claude:1"]);
     expect(filterLocalSessions(rows, "CODEX", "", "all").map(r => r.id)).toEqual(["codex:1"]);
   });
+  it("keeps a background server with unverified ownership out of the process-associated view", () => {
+    const unknown = { ...rows[1]!, active: false, ownerUnverified: true };
+    expect(filterLocalSessions([unknown], "", "", "all")).toEqual([unknown]);
+    expect(filterLocalSessions([unknown], "", "", "active")).toEqual([]);
+  });
   it("separates process association from attention", () => {
     expect(filterLocalSessions(rows, "", "", "active")).toHaveLength(2);
     expect(filterLocalSessions(rows, "", "", "attention").map(r => r.id)).toEqual(["codex:1"]);
   });
+});
+
+it("requires the live receipt to belong to the card's exact OpenCode store", () => {
+  const sessionId = "ses_same", storeScope = "a".repeat(64);
+  const key = `opencode:store-${storeScope}:${sessionId}`;
+  expect(matchesOpenCodeReceipt(key, { sessionId, storeScope })).toBe(true);
+  expect(matchesOpenCodeReceipt(key, { sessionId, storeScope: "b".repeat(64) })).toBe(false);
+  expect(matchesOpenCodeReceipt(key, { sessionId })).toBe(false);
+  expect(matchesOpenCodeReceipt("opencode:" + sessionId, { sessionId })).toBe(true);
+  expect(matchesOpenCodeReceipt("opencode:" + sessionId, { sessionId, storeScope })).toBe(false);
 });

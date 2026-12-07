@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
-import { selectTasks, isStale, TASK_LANES, mergeBoardSnapshot, latestReply, canOrganize, taskSummary, originalReplyLabel,
+import { selectTasks, isStale, TASK_LANES, mergeBoardSnapshot, latestReply, canOrganize, taskSummary, originalReplyLabel, taskCompletionBlock,
   taskAttentionPriority, taskPrimaryAction, countTaskViews, taskFilterFacets } from "./task-board-model";
+import { taskPriorityReview, taskPriorityWork } from "./task-priority";
+import { projectPathKey } from "./task-board-model";
 import type { BoardTask, BoardSnapshot, ReplyReceipt } from "./local-session-client";
 
 it("shows a different unresolved native receipt before a newer reviewed receipt", () => {
@@ -20,6 +22,20 @@ const task = (values: Partial<BoardTask> = {}): BoardTask => ({
   createdAt:"2026-10-01T00:00:00Z",updatedAt:"2026-10-01T00:00:00Z",revision:1,manualLane:true,running:false,session:null,...values,
 });
 describe("task matrix",()=>{
+  it("shows acceptance consistently and distinguishes a delivery from its finished turn", () => {
+    const run = { status: "completed" } as BoardTask["currentRun"];
+    expect(taskSummary(task({ lane: "done", currentRun: run }))).toBe("已由你确认完成");
+    expect(taskSummary(task({ lane: "done" }))).toBe("已由你确认完成");
+    const session = { status: "idle", lastTurnStatus: "completed", lastTurnId: "previous",
+      lastReply: { status: "delivered", id: "r", turnId: "sent" } } as NonNullable<BoardTask["session"]>;
+    const row = task({ lane: "review", session });
+    expect(taskCompletionBlock(row)).toBe("已投递 · 等待核验本轮结束");
+    expect(taskPrimaryAction(row).action).toBe("open");
+    const returned = { ...row, session: { ...session, lastTurnId: "sent" } };
+    expect(taskCompletionBlock(returned)).toBeUndefined();
+    expect(taskSummary(returned)).toBe("结果待验收");
+    expect(taskCompletionBlock({ ...row, settledReplyId: "r" })).toBeUndefined();
+  });
   it("labels uncertain decisions separately and preserves the running-task lock", () => {
     const currentRun = { status: "running", pendingApprovals: 0, unconfirmedDecisions: 2 } as BoardTask["currentRun"];
     const row = task({ lane: "review", running: true, currentRun });
@@ -201,4 +217,53 @@ describe("task matrix",()=>{
     expect(selectTasks([row],{view:"active",project:"/a/project"})).toHaveLength(1);
     expect(selectTasks([row],{view:"active",project:"/b/project"})).toHaveLength(0);
   });
+});
+
+it("shares multi-word matches and project keys between cards and facet counts", () => {
+  const row = task({ title: "FOF 控制台", tool: "qoder", session: { cwd: "/Repo/" } as BoardTask["session"] });
+  const other = { ...row, id: "other", session: { cwd: "/Repo" } as BoardTask["session"] };
+  const filter = { view: "active", query: " QODER   fof ", tool: "", project: "/Repo/" } as const;
+  expect(selectTasks([row, other], filter)).toEqual([row, other]);
+  expect(selectTasks([row], { ...filter, query: "FOF 缺词" })).toEqual([]);
+  const facets = taskFilterFacets([row, other], filter);
+  expect(facets.views.active).toBe(2);
+  expect([...facets.projects.keys()]).toEqual(["/Repo"]);
+  expect(selectTasks([row], { ...filter, project: "/repo" })).toEqual([]);
+  for (const path of ["/", "C:\\", "C:/"]) expect(projectPathKey(path)).toBe(path);
+  expect(projectPathKey("C:\\Repo\\")).toBe("C:\\Repo");
+  expect(projectPathKey("\\\\host\\share\\")).toBe("\\\\host\\share");
+  expect(projectPathKey("/folder/literal\\")).toBe("/folder/literal\\");
+});
+
+it("distinguishes a prestart assessment from an old missing work identifier", () => {
+  const row = task({ priority: { important: true, urgent: false, complexity: null }, observedTurnId: "one" });
+  expect(taskPriorityReview(row, "2026-12-05")).toBe("");
+  const prestart = { ...row, priorityReviewedWork: "before-first-run" };
+  expect(taskPriorityReview(prestart, "2026-12-05")).toBe("");
+  expect(taskPriorityReview({ ...prestart, firstStartedRunId: "first" }, "2026-12-05")).toBe("已首次开工");
+});
+
+it("shows the timestamp of the last Qoder event while live status is unknown", () => {
+  const row = task({ lane: "running", sessionId: "qoder:test", tool: "qoder", session: {
+    id: "qoder:test", status: "unknown", lastActivityAt: "2026-12-04T07:15:00Z",
+  } as BoardTask["session"] });
+  expect(taskSummary(row)).toMatch(/运行状态待核验.*最后活动.*2026/);
+  expect(taskCompletionBlock(row)).toBeTruthy();
+});
+
+it("keeps silent Qoder work unconfirmed even after moving columns, but accepts a returned Claude run", () => {
+  const session = { status: "unknown", lastActivityAt: "2026-12-05T08:00:00Z",
+    lastReply: { id: "old", status: "completed" } } as NonNullable<BoardTask["session"]>;
+  const stale = task({ tool: "qoder", lane: "review", session, qoderRunObserved: true });
+  expect(taskCompletionBlock(stale)).toBeTruthy();
+  expect(taskPrimaryAction(stale).label).toBe("查看状态");
+  const returned = task({ source: "session", tool: "claude", lane: "review", observedRunReturn: true,
+    session: { status: "unknown" } as BoardTask["session"] });
+  expect(taskPrimaryAction(returned).label).toBe("确认完成");
+});
+
+it("invalidates a queued priority draft when the same business run actually starts", () => {
+  const queued = task({ currentRun: { id: "job" } as BoardTask["currentRun"], priorityReviewedWork: "before-first-run" });
+  expect(taskPriorityWork(queued)).toBe("before-first-run:job");
+  expect(taskPriorityWork({ ...queued, firstStartedRunId: "job" })).toBe("run:job");
 });

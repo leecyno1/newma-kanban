@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { SourceLiveView, createLocalSessionClient } from "./local-session-client";
+import { matchesOpenCodeReceipt, type SourceLiveView, type createLocalSessionClient } from "./local-session-client";
 import { SourceLiveApprovalCard } from "./SourceLiveApprovalCard";
 import { SourceLiveQuestionCard } from "./SourceLiveQuestionCard";
 
@@ -114,12 +114,17 @@ export function SourceLiveStatus({ taskId, sessionId, revision, client, onView, 
   }
   refreshRef.current = refresh;
   const unverified = view?.status === "unverified" || view?.permissionsAvailable === false;
-  const actionsDisabled = !active || !fresh || disabled || loading || !!error || unverified;
+  const reviewDisabled = !active || !fresh || disabled || loading || !!error || unverified;
+  const actionsDisabled = reviewDisabled || !!view?.legacyReviewToken;
   return <div aria-label="OpenCode 原端状态"><div className="kb-chat-context">
     <button type="button" disabled={!active || loading || disabled} onClick={() => void refresh()}>{loading ? "正在读取原端…" : "查看 OpenCode 原端"}</button>
     {view && <span role="status">{!active ? "原端观察已暂停，以下为上次快照" : loading ? "正在核验原端状态" : !fresh || error ? "原端状态待核验，以下为上次快照" : unverified ? "原端状态待核验" : view.status === "idle" ? "原端空闲" : view.status === "busy" ? "原端正在运行" : "原端正在重试"}</span>}
     {unverified && <span role="status">待审批列表暂不可读，请在原应用检查；可查看历史，暂不能发送或处理请求。</span>}
-    {view?.pendingDelivery && <span>上次消息尚未确认终态，刷新原端后才能继续发送</span>}
+    {view?.legacyReviewToken ? <span>旧版有待核验的操作回执，暂时无法确认来源目录。请在原端核验后继续。</span> : view?.pendingDelivery && <span>上次消息尚未确认终态，刷新原端后才能继续发送</span>}
+    {view?.legacyReviewToken && <UnknownReceipt key={view.legacyReviewToken} operation="legacy" targetId={view.legacyReviewToken}
+      taskId={taskId} sessionId={sessionId} revision={revision} client={client}
+      disabled={reviewDisabled || view.status !== "idle"}
+      refresh={() => void refresh()} />}
     {!!view?.permissions.length && <span>{view.permissions.length} 项待审批</span>}
     {!!view?.pendingQuestions && <span>{view.pendingQuestions} 项待回答{!view.questions ? "，请在原端处理" : ""}</span>}
     {error && <span role="alert">{error}</span>}
@@ -136,14 +141,14 @@ export function SourceLiveStatus({ taskId, sessionId, revision, client, onView, 
     </div>}
     {!!view?.unconfirmedApprovals?.length && <small role="status">有 {view.unconfirmedApprovals.length} 项审批结果待核验；请求消失不代表允许或拒绝，请在原端确认。</small>}
     {!!view?.unconfirmedQuestions?.length && <small role="status">有 {view.unconfirmedQuestions.length} 项回答结果待核验；问题消失不代表已回答，请在原端确认。</small>}
-    {view?.unconfirmedApprovals?.map(id => <UnknownReceipt key={`permission:${id}`} operation="permission" targetId={id} taskId={taskId} sessionId={sessionId} revision={revision} client={client} disabled={actionsDisabled} refresh={() => void refresh()} />)}
-    {view?.unconfirmedQuestions?.map(id => <UnknownReceipt key={`question:${id}`} operation="question" targetId={id} taskId={taskId} sessionId={sessionId} revision={revision} client={client} disabled={actionsDisabled} refresh={() => void refresh()} />)}
+    {view?.unconfirmedApprovals?.map(id => <UnknownReceipt key={`permission:${id}`} operation="permission" targetId={id} taskId={taskId} sessionId={sessionId} revision={revision} client={client} disabled={reviewDisabled} refresh={() => void refresh()} />)}
+    {view?.unconfirmedQuestions?.map(id => <UnknownReceipt key={`question:${id}`} operation="question" targetId={id} taskId={taskId} sessionId={sessionId} revision={revision} client={client} disabled={reviewDisabled} refresh={() => void refresh()} />)}
     {view && !Array.isArray(view.unconfirmedQuestions) && <small role="status">当前原端连接无法核验问题回执，暂不能发送；请更新连接服务。</small>}
   </div>;
 }
 
 function UnknownReceipt({ operation, targetId, taskId, sessionId, revision, client, disabled, refresh }: {
-  operation: "permission" | "question"; targetId: string; taskId: string; sessionId: string; revision: number;
+  operation: "permission" | "question" | "legacy"; targetId: string; taskId: string; sessionId: string; revision: number;
   client: ReturnType<typeof createLocalSessionClient>; disabled: boolean; refresh: () => void;
 }) {
   const [confirmed, setConfirmed] = useState(false);
@@ -153,7 +158,7 @@ function UnknownReceipt({ operation, targetId, taskId, sessionId, revision, clie
   const request = useRef<AbortController | undefined>(undefined);
   const deadline = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; clearTimeout(deadline.current); request.current?.abort(); request.current = undefined; }; }, []);
-  const label = operation === "permission" ? "审批" : "回答";
+  const label = operation === "legacy" ? "旧版操作" : operation === "permission" ? "审批" : "回答";
   function stopWaiting(controller: AbortController) {
     if (request.current !== controller) return;
     request.current = undefined; clearTimeout(deadline.current); controller.abort(); locked.current = false;
@@ -167,7 +172,7 @@ function UnknownReceipt({ operation, targetId, taskId, sessionId, revision, clie
     try {
       const result = await client.sourceLiveAcknowledge(taskId, revision, operation, targetId, controller.signal);
       if (request.current !== controller || controller.signal.aborted) return;
-      if (result.status !== "acknowledged" || !sessionId.startsWith("opencode:") || result.sessionId !== sessionId.slice(9)
+      if (result.status !== "acknowledged" || !matchesOpenCodeReceipt(sessionId, result)
           || result.operation !== operation || result.targetId !== targetId) throw Error("回执身份不匹配，请刷新原端状态核验。");
       if (mounted.current) refresh();
     } catch (reason) {
@@ -181,7 +186,7 @@ function UnknownReceipt({ operation, targetId, taskId, sessionId, revision, clie
   }
   return <details aria-label={`待核验${label} ${targetId}`} className="kb-approval" onToggle={event => { if (!event.currentTarget.open) setConfirmed(false); }}>
     <summary>核验后解除等待</summary>
-    <small>请先在原工具核对 {label}。解除仅允许继续操作，不代表原操作成功、失败或停止；原操作可能仍在执行。</small>
+    <small>{operation === "legacy" ? "请核对当前数据库中此会话的历史。确认后仅解除本库等待，并保留旧版操作回执。" : `请先在原工具核对 ${label}。解除仅允许继续操作，不代表原操作成功、失败或停止；原操作可能仍在执行。`}</small>
     <label><input type="checkbox" checked={confirmed} disabled={waiting} onChange={event => setConfirmed(event.target.checked)} /> 我已在原端核验，并理解上述风险</label>
     <button type="button" disabled={disabled || waiting || !confirmed} onClick={() => void acknowledge()}>{waiting ? "正在确认…" : "确认解除等待"}</button>
     {waiting && <button type="button" onClick={() => request.current && stopWaiting(request.current)}>停止等待回执</button>}

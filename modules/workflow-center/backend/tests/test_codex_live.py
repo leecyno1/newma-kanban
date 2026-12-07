@@ -211,8 +211,11 @@ def test_unreadable_loaded_thread_does_not_disable_other_live_threads(live):
     native.call = read
     cards = [{"tool": "codex", "nativeId": "missing", "active": False, "ownerDetected": True, "status": "unknown", "replySupported": False},
              {"tool": "codex", "nativeId": "native", "active": False, "ownerDetected": True, "status": "unknown", "replySupported": False}]
+    for card in cards:
+        card["ownerUnverified"] = True
     result = bridge.enrich(cards)
     assert result["connected"] is True
+    assert all(not card.get("ownerUnverified") for card in cards)
     assert cards[0]["active"] is True and cards[0]["ownerDetected"] is True
     assert cards[0]["replySupported"] is False and "核验" in cards[0]["replyReason"]
     assert cards[1]["replySupported"] is True and cards[1]["liveTurnId"] == "turn-1"
@@ -258,6 +261,8 @@ def test_inconsistent_native_status_does_not_enable_reply(live, state, turns, ex
     assert bridge.enrich([card])["connected"] is True
     assert card["status"] == expected and card["replySupported"] is False
     assert "replyMode" not in card and "liveTurnId" not in card
+    if state["type"] == "notLoaded":
+        assert not card["active"] and card["ownerUnverified"] and card["ownerDetected"]
     if expected == "attention":
         assert card["waitingFor"] == ["approval"]
         native.loaded = []
@@ -280,6 +285,7 @@ def test_missing_live_thread_clears_stale_reply_state(live, disconnected, mode):
             "replyMode": mode, **({"liveTurnId": "stale-turn"} if mode == "steer" else {})}
     assert bridge.enrich([card])["connected"] is not disconnected
     assert card["status"] == "unknown" and card["replySupported"] is False
+    assert not card["active"] and card["ownerUnverified"] and card["ownerDetected"]
     assert "replyMode" not in card and "liveTurnId" not in card
 
 

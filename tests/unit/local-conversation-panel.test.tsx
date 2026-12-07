@@ -2,6 +2,7 @@
 import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { composerStorage } from "../../modules/workflow-center/src/composer-storage";
 import { TaskConversation } from "../../modules/workflow-center/src/TaskConversation";
 import { LocalConversationPage } from "../../modules/workflow-center/src/LocalConversationPage";
 import { SourceLiveStatus } from "../../modules/workflow-center/src/SourceLiveStatus";
@@ -11,7 +12,10 @@ import { loadConversationSurface } from "../../modules/workflow-center/src/conve
 import type { BoardTask, LocalMessages, ReplyReceipt, createLocalSessionClient } from "../../modules/workflow-center/src/local-session-client";
 
 const connection = vi.hoisted(() => ({ create: vi.fn() }));
-vi.mock("../../modules/workflow-center/src/local-session-client", () => ({ createLocalSessionClient: connection.create }));
+vi.mock("../../modules/workflow-center/src/local-session-client", async importOriginal => ({
+  ...await importOriginal<typeof import("../../modules/workflow-center/src/local-session-client")>(),
+  createLocalSessionClient: connection.create,
+}));
 const originalShowModal = HTMLDialogElement.prototype.showModal;
 const originalClose = HTMLDialogElement.prototype.close;
 const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
@@ -84,6 +88,24 @@ it("moves between matches in a long original conversation without rebuilding eve
 });
 const props = (client: ReturnType<typeof clientFixture>) => ({
   client: client as unknown as ReturnType<typeof createLocalSessionClient>, close: vi.fn(), changed: vi.fn(async () => {}), organize: vi.fn(async () => {}), notice: "", writing: false,
+});
+
+it("locks completion in task details until the native wait has cleared", async () => {
+  const client = clientFixture(), row = task("source-completion"), p = props(client);
+  const waiting: BoardTask = { ...row, lane: "review",
+    session: { ...row.session!, status: "attention", waitingFor: ["input"], lastTurnStatus: "inProgress", lastTurnId: "turn" } };
+  const view = render(<TaskConversation {...p} task={waiting} presentation="panel" />);
+  const button = await screen.findByRole<HTMLButtonElement>("button", { name: "确认完成" });
+  expect(button.disabled).toBe(true);
+  expect(button.title).toContain("等你审批或回答");
+  fireEvent.click(button);
+  expect(p.organize).not.toHaveBeenCalled();
+  const finished: BoardTask = { ...waiting, revision: 2,
+    session: { ...waiting.session!, status: "idle", waitingFor: [], lastTurnStatus: "completed" } };
+  view.rerender(<TaskConversation {...p} task={finished} presentation="panel" />);
+  expect(button.disabled).toBe(false);
+  fireEvent.click(button);
+  expect(p.organize).toHaveBeenCalledWith([finished], "done");
 });
 
 it.each(["dialog", "panel"] as const)("opens slash actions for an original session in %s without sending or changing its model", async presentation => {
@@ -747,6 +769,40 @@ it.each(["busy", "retry"] as const)("streams only the last assistant message of 
   expect(client.reply).not.toHaveBeenCalled();
 });
 
+it("highlights updates to the latest reply paragraph and preserves the Markdown structure", async () => {
+  const { default: StreamingMarkdown } = await import("../../modules/workflow-center/src/StreamingMarkdown");
+  const initial = "## 正在检查\n\n```ts\nconst result = 1;\n```\n\n读取完毕。";
+  const answer = initial + " 正在汇总。";
+  const preference = { matches: false };
+  vi.stubGlobal("matchMedia", () => preference);
+  const cancel = vi.fn(), animate = vi.fn(() => ({ cancel }));
+  const original = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "animate");
+  Object.defineProperty(HTMLElement.prototype, "animate", { value: animate, configurable: true });
+  try {
+    const view = render(<StreamingMarkdown text={initial} streaming />);
+    const code = view.container.querySelector("pre code");
+    expect(code?.textContent).toContain("const result = 1;");
+    expect(screen.getByRole("heading", { name: "正在检查" })).toBeTruthy();
+    expect(animate).not.toHaveBeenCalled();
+    view.rerender(<StreamingMarkdown text={answer} streaming />);
+    expect(animate).toHaveBeenCalledOnce();
+    expect(animate.mock.contexts[0]).toBe(screen.getByText("读取完毕。 正在汇总。"));
+    preference.matches = true;
+    const final = answer + "\n\n新段落。";
+    view.rerender(<StreamingMarkdown text={final} streaming />);
+    expect(screen.getByText("新段落。")).toBeTruthy();
+    expect(animate).toHaveBeenCalledOnce();
+    view.rerender(<StreamingMarkdown text={final} streaming={false} />);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(view.container.querySelector("pre code")).toBe(code);
+    expect(view.container.querySelector("[data-streaming]")).toBeNull();
+  } finally {
+    if (original) Object.defineProperty(HTMLElement.prototype, "animate", original);
+    else Reflect.deleteProperty(HTMLElement.prototype, "animate");
+    vi.unstubAllGlobals();
+  }
+});
+
 it("shows tool-only OpenCode steps and updates their state on refresh", async () => {
   const client = clientFixture(), row = task("live-tools"), handlers = props(client);
   row.tool = "opencode"; row.sessionId = "opencode:ses_tools";
@@ -772,6 +828,57 @@ it("shows tool-only OpenCode steps and updates their state on refresh", async ()
   fireEvent.click(screen.getByRole("button", { name: "查看 OpenCode 原端" }));
   expect(await within(steps).findByText("已完成")).toBeTruthy();
   expect(within(steps).queryByText("运行中")).toBeNull();
+});
+
+it("lets a reader review observed tool steps and return to the live edge", async () => {
+  const client = clientFixture(), row = task("live-trace");
+  row.tool = "opencode"; row.sessionId = "opencode:ses_trace";
+  row.session = { ...row.session!, id: row.sessionId, nativeId: "ses_trace", tool: "opencode", replySupported: false };
+  const base = { status: "busy", historyCursor: null, messagesTruncated: false, permissions: [], questions: [], pendingQuestions: 0,
+    pendingDelivery: false, unconfirmedApprovals: [], unconfirmedQuestions: [] };
+  const first = { id: "read-1", name: "read", status: "completed", path: "/private/synthetic/src.ts" };
+  const second = { id: "run-1", name: "bash", status: "running" };
+  const next = { id: "search-1", name: "grep", status: "running" };
+  const snapshot = (tools: unknown[]) => ({ ...base, messages: [{ id: "msg_trace", role: "assistant", text: "正在验证", tools }] });
+  const readDetail = vi.fn();
+  Object.assign(client, { sourceLiveConfigured: () => true, sourceLiveToolDetail: readDetail,
+    sourceLiveModels: vi.fn().mockResolvedValue({ supported: false, models: [], note: "" }),
+    sourceLiveView: vi.fn().mockResolvedValueOnce(snapshot([first, second]))
+      .mockResolvedValue(snapshot([first, { ...second, status: "completed" }, next])) });
+  render(<TaskConversation {...props(client)} task={row} presentation="panel" />);
+  fireEvent.click(await screen.findByRole("button", { name: "查看 OpenCode 原端" }));
+  const summary = await screen.findByText("执行轨迹");
+  const disclosure = summary.closest("details")!;
+  act(() => { disclosure.open = true; fireEvent(disclosure, new Event("toggle")); });
+  const trace = within(await screen.findByRole("region", { name: "工具执行轨迹" }));
+  const selected = () => trace.getAllByRole("listitem").find(item => item.getAttribute("aria-current") === "step");
+  expect(selected()?.textContent).toContain("bash");
+  fireEvent.change(trace.getByRole("slider", { name: "查看工具步骤" }), { target: { value: "0" } });
+  expect(selected()?.textContent).toContain("read");
+  fireEvent.click(screen.getByRole("button", { name: "查看 OpenCode 原端" }));
+  await trace.findByText("grep");
+  expect(selected()?.textContent).toContain("read");
+  fireEvent.click(trace.getByRole("button", { name: "跟随最新" }));
+  expect(selected()?.textContent).toContain("grep");
+  expect(disclosure.textContent).not.toContain("/private/synthetic");
+  expect(readDetail).not.toHaveBeenCalled();
+});
+
+it("reports an evicted trace cursor without silently following the newest step", async () => {
+  const { ActivityTrace } = await import("../../modules/workflow-center/src/ActivityTrace");
+  const steps = Array.from({ length: 13 }, (_, index) => ({ id: String(index), name: "other", status: "completed" }));
+  const { rerender } = render(<ActivityTrace steps={steps.slice(0, 12)} live />);
+  const disclosure = screen.getByText("执行轨迹").closest("details")!;
+  act(() => { disclosure.open = true; fireEvent(disclosure, new Event("toggle")); });
+  const trace = within(await screen.findByRole("region", { name: "工具执行轨迹" }));
+  fireEvent.change(trace.getByRole("slider"), { target: { value: "0" } });
+  rerender(<ActivityTrace steps={steps.slice(1)} live />);
+  expect(trace.getByRole("status").textContent).toContain("已移出最近步骤");
+  expect(disclosure.querySelector('[aria-current="step"]')).toBeNull();
+  expect(trace.getByText("1. other")).toBeTruthy();
+  expect(trace.getByText("12. other")).toBeTruthy();
+  fireEvent.click(trace.getByRole("button", { name: "跟随最新" }));
+  expect(disclosure.querySelector('[aria-current="step"]')?.textContent).toContain("12. other");
 });
 
 it("opens an original OpenCode tool file using the server-bound project target", async () => {
@@ -3791,4 +3898,341 @@ it("restarts fallback history after visibility changes even when the old read ne
     expect((input as HTMLTextAreaElement).value).toBe("未发送的草稿");
     expect(client.reply).not.toHaveBeenCalled();
   } finally { Object.defineProperty(document, "hidden", { configurable: true, value: false }); }
+});
+
+it("restores the draft for each OpenCode database when two stores share one native ID", async () => {
+  const client = Object.assign(clientFixture(), { draftScope: () => "one-shared-task-db" });
+  const handlers = props(client);
+  const rows = ["a", "b"].map(key => {
+    const row = task("opencode-card-" + key);
+    row.tool = "opencode"; row.sessionId = "opencode:store-" + key.repeat(64) + ":ses_same";
+    row.session = { ...row.session!, id: row.sessionId, tool: "opencode", nativeId: "ses_same", replySupported: false };
+    return row;
+  });
+  for (const [index, previous] of [[0, ""], [1, ""], [0, "draft 0"], [1, "draft 1"]] as const) {
+    const view = render(<TaskConversation {...handlers} task={rows[index]} />);
+    const input = await screen.findByRole("textbox", { name: "补充需求" }) as HTMLTextAreaElement;
+    expect(input.value).toBe(previous);
+    if (!previous) fireEvent.change(input, { target: { value: "draft " + index } });
+    view.unmount();
+  }
+  expect(client.reply).not.toHaveBeenCalled();
+});
+
+it("reviews an ambiguous old receipt only after explicit confirmation for the current database", async () => {
+  const scope = "c".repeat(64), token = "a".repeat(64);
+  const snapshot = { status: "idle", messages: [], permissions: [], pendingQuestions: 0, pendingDelivery: false, unconfirmedApprovals: [], unconfirmedQuestions: [] };
+  const read = vi.fn().mockResolvedValueOnce({ ...snapshot, legacyReviewToken: token, pendingDelivery: true }).mockResolvedValue(snapshot);
+  const review = vi.fn().mockResolvedValue({ status: "acknowledged", sessionId: "ses_same", storeScope: scope, operation: "legacy", targetId: token });
+  const client = { sourceLiveView: read, sourceLiveAcknowledge: review } as unknown as ReturnType<typeof createLocalSessionClient>;
+  render(<SourceLiveStatus taskId="blue" sessionId={`opencode:store-${scope}:ses_same`} revision={2} client={client} onView={vi.fn()} resetKey={0} refreshKey={0} disabled={false} />);
+  fireEvent.click(screen.getByRole("button", { name: "查看 OpenCode 原端" }));
+  fireEvent.click(await screen.findByText("核验后解除等待"));
+  const button = screen.getByText("确认解除等待") as HTMLButtonElement;
+  expect(button.disabled).toBe(true);
+  fireEvent.click(screen.getByRole("checkbox", { name: /我已在原端核验/ }));
+  fireEvent.click(button);
+  await waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  expect(review).toHaveBeenCalledExactlyOnceWith("blue", 2, "legacy", token, expect.any(AbortSignal));
+  expect(screen.queryByText("核验后解除等待")).toBeNull();
+});
+
+function legacyReviewFixture(stream = false) {
+  const old = { ...task("old-card"), sessionId: "opencode:ses_shared", tool: "opencode", session: null,
+    disposition: "archive" as const, manualLane: true, lane: "done" as const };
+  const card = (id: string, digit: string) => ({ ...task(id), tool: "opencode",
+    sessionId: "opencode:store-" + digit.repeat(64) + ":ses_shared", session: null });
+  const red = card("red-card", "a"), blue = card("blue-card", "b");
+  const rows = [old, red, blue];
+  const client = { ...clientFixture(), board: vi.fn(async (): Promise<{ tasks: BoardTask[] }> => ({ tasks: rows })),
+    watchMessages: stream ? vi.fn().mockRejectedValue(Error("offline")) : undefined };
+  const storage = (row: BoardTask) => composerStorage(client, "source", JSON.stringify([row.id, row.sessionId]));
+  storage(old).save({ text: "保留旧卡原文", model: "old-model" });
+  const p = props(client);
+  const view = render(<TaskConversation {...p} task={old} presentation="panel" />);
+  return { ...view, old, red, blue, rows, client, p, storage };
+}
+
+it("opens an unmounted legacy card without polling history and resumes reading when its session is mounted", async () => {
+  const h = legacyReviewFixture(true);
+  await screen.findByRole("button", { name: "核对旧卡来源" });
+  expect(h.client.watchMessages).not.toHaveBeenCalled();
+  expect(h.client.messages).not.toHaveBeenCalled();
+  expect(h.client.models).not.toHaveBeenCalled();
+  expect(screen.getByText(/旧卡未记录数据库/)).toBeTruthy();
+  const mounted = { ...h.old, session: details(h.old.sessionId).session };
+  h.rerender(<TaskConversation {...h.p} task={mounted} presentation="panel" />);
+  await screen.findByText("history-" + h.old.sessionId);
+  h.rerender(<TaskConversation {...h.p} task={h.old} presentation="panel" />);
+  await screen.findByText(/旧卡未记录数据库/);
+  expect(screen.queryByText("history-" + h.old.sessionId)).toBeNull();
+  h.client.watchMessages!.mockClear();
+  h.client.messages.mockClear();
+  h.rerender(<TaskConversation {...h.p} task={h.red} presentation="panel" />);
+  await screen.findByText(/此卡的 OpenCode 数据库未连接/);
+  expect(screen.queryByRole("button", { name: "核对旧卡来源" })).toBeNull();
+  expect(h.client.watchMessages).not.toHaveBeenCalled();
+  expect(h.client.messages).not.toHaveBeenCalled();
+});
+
+it("copies only confirmed legacy draft text and applies progress only on a separate click", async () => {
+  const h = legacyReviewFixture();
+  const sourceBefore = h.storage(h.old).read();
+  const open = await screen.findByRole("button", { name: "核对旧卡来源" });
+  expect(h.client.board).not.toHaveBeenCalled();
+  fireEvent.click(open);
+  const select = await screen.findByRole("combobox", { name: "目标来源" });
+  await waitFor(() => expect((select as HTMLSelectElement).options.length).toBe(3));
+  expect((select as HTMLSelectElement).value).toBe("");
+  fireEvent.change(select, { target: { value: h.blue.id } });
+  fireEvent.click(screen.getByRole("button", { name: "复制草稿到所选卡" }));
+  await screen.findByText("草稿副本已保存到所选卡。旧卡保留原文。");
+  expect(h.storage(h.blue).read().value).toMatchObject({ text: "保留旧卡原文", model: "" });
+  expect(h.storage(h.red).read()).toEqual({});
+  expect(h.storage(h.old).read()).toEqual(sourceBefore);
+  expect(h.p.organize).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "将所选卡进度设为「已完成」" }));
+  await waitFor(() => expect(h.p.organize).toHaveBeenCalledWith([h.blue], "done"));
+  expect(h.client.reply).not.toHaveBeenCalled();
+  h.rerender(<TaskConversation {...h.p} task={h.blue} presentation="panel" />);
+  await waitFor(() => expect((screen.getByRole("textbox", { name: "补充需求" }) as HTMLTextAreaElement).value).toBe("保留旧卡原文"));
+});
+
+it("keeps existing target decisions and rejects a target revision changed after selection", async () => {
+  const h = legacyReviewFixture();
+  h.red.manualLane = true;
+  h.storage(h.red).save({ text: "现有草稿", model: "red-model" });
+  fireEvent.click(await screen.findByRole("button", { name: "核对旧卡来源" }));
+  const select = await screen.findByRole("combobox", { name: "目标来源" });
+  await waitFor(() => expect((select as HTMLSelectElement).options.length).toBe(3));
+  fireEvent.change(select, { target: { value: h.red.id } });
+  expect((screen.getByRole("button", { name: "复制草稿到所选卡" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "将所选卡进度设为「已完成」" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(select, { target: { value: h.blue.id } });
+  h.client.board.mockResolvedValue({ tasks: [h.old, h.red, { ...h.blue, revision: h.blue.revision + 1 }] });
+  fireEvent.click(screen.getByRole("button", { name: "复制草稿到所选卡" }));
+  await screen.findByText("目标卡已变化，请重新选择。");
+  expect(h.storage(h.blue).read()).toEqual({});
+  expect(h.storage(h.red).read().value).toEqual({ text: "现有草稿", model: "red-model" });
+  expect(h.p.organize).not.toHaveBeenCalled();
+});
+
+it("drops an in-flight legacy copy after closing the source review", async () => {
+  const h = legacyReviewFixture();
+  const toggle = await screen.findByRole("button", { name: "核对旧卡来源" });
+  fireEvent.click(toggle);
+  const select = await screen.findByRole("combobox", { name: "目标来源" });
+  await waitFor(() => expect((select as HTMLSelectElement).options.length).toBe(3));
+  fireEvent.change(select, { target: { value: h.red.id } });
+  let finish!: (value: { tasks: typeof h.rows }) => void;
+  h.client.board.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  fireEvent.click(screen.getByRole("button", { name: "复制草稿到所选卡" }));
+  fireEvent.click(toggle);
+  await act(async () => finish({ tasks: h.rows }));
+  expect(h.storage(h.red).read()).toEqual({});
+  expect(h.client.reply).not.toHaveBeenCalled();
+});
+
+it("rechecks a newly pending target delivery and leaves a draft empty if saving the copy fails", async () => {
+  const h = legacyReviewFixture();
+  fireEvent.click(await screen.findByRole("button", { name: "核对旧卡来源" }));
+  const select = await screen.findByRole("combobox", { name: "目标来源" });
+  await waitFor(() => expect((select as HTMLSelectElement).options.length).toBe(3));
+  fireEvent.change(select, { target: { value: h.blue.id } });
+  const copy = screen.getByRole("button", { name: "复制草稿到所选卡" });
+  const pending: BoardTask["session"] = { ...details(h.blue.sessionId).session, lastReply: { id: "pending", sessionId: h.blue.sessionId, status: "unconfirmed", answer: "", error: "" } };
+  h.client.board.mockResolvedValueOnce({ tasks: [h.old, h.red, { ...h.blue, session: pending }] });
+  fireEvent.click(copy);
+  await screen.findByText(/未复制。/);
+  expect(h.storage(h.blue).read()).toEqual({});
+  fireEvent.click(screen.getByRole("button", { name: "刷新候选" }));
+  await waitFor(() => expect((copy as HTMLButtonElement).disabled).toBe(false));
+  const write = vi.spyOn(Object.getPrototypeOf(window.sessionStorage), "setItem").mockImplementation(() => { throw Error("quota"); });
+  try {
+    fireEvent.click(copy);
+    await screen.findByText(/未复制。/);
+    expect(write).toHaveBeenCalled();
+    expect(h.storage(h.blue).read()).toEqual({});
+    expect((copy as HTMLButtonElement).disabled).toBe(false);
+  } finally { write.mockRestore(); }
+});
+
+it("offers a moved database only for an offline scoped card and rechecks the mounted destination before copying", async () => {
+  const h = legacyReviewFixture();
+  const original = { ...h.red, manualLane: true, lane: "done" as const };
+  const moved = { ...h.blue, session: details(h.blue.sessionId).session };
+  const unrelated = { ...moved, id: "other-task", sessionId: moved.sessionId + "2", session: details(moved.sessionId + "2").session };
+  const list = [h.old, original, moved, unrelated];
+  h.client.board.mockResolvedValue({ tasks: list });
+  h.rerender(<TaskConversation {...h.p} task={original} presentation="panel" />);
+  fireEvent.change(await screen.findByRole("textbox", { name: "补充需求" }), { target: { value: "搬家前的文字" } });
+  fireEvent.click(await screen.findByRole("button", { name: "核对搬家后的数据库" }));
+  const select = await screen.findByRole("combobox", { name: "目标来源" }) as HTMLSelectElement;
+  await waitFor(() => expect(Array.from(select.options, option => option.value)).toEqual(["", moved.id]));
+  expect(select.value).toBe("");
+  fireEvent.change(select, { target: { value: moved.id } });
+  h.client.board.mockResolvedValueOnce({ tasks: [{ ...original, session: details(original.sessionId).session }, moved] });
+  fireEvent.click(screen.getByRole("button", { name: "复制草稿到所选卡" }));
+  await screen.findByText("旧卡已变化，请刷新看板后重新核对。");
+  expect(h.storage(moved).read()).toEqual({});
+  fireEvent.click(screen.getByRole("button", { name: "刷新候选" }));
+  await waitFor(() => expect(select.options.length).toBe(2));
+  fireEvent.change(select, { target: { value: moved.id } });
+  h.client.board.mockResolvedValueOnce({ tasks: [original, { ...moved, session: null }] });
+  fireEvent.click(screen.getByRole("button", { name: "复制草稿到所选卡" }));
+  await screen.findByText("目标卡已变化，请重新选择。");
+  expect(h.storage(moved).read()).toEqual({});
+  fireEvent.click(screen.getByRole("button", { name: "刷新候选" }));
+  await waitFor(() => expect(select.options.length).toBe(2));
+  fireEvent.change(select, { target: { value: moved.id } });
+  fireEvent.click(screen.getByRole("button", { name: "复制草稿到所选卡" }));
+  await screen.findByText("草稿副本已保存到所选卡。旧卡保留原文。");
+  expect(h.storage(moved).read().value).toMatchObject({ text: "搬家前的文字" });
+  expect(h.p.organize).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "将所选卡进度设为「已完成」" }));
+  await waitFor(() => expect(h.p.organize).toHaveBeenCalledExactlyOnceWith([moved], "done"));
+  h.rerender(<TaskConversation {...h.p} task={moved} presentation="panel" />);
+  expect(screen.queryByRole("button", { name: "核对搬家后的数据库" })).toBeNull();
+  expect(h.client.reply).not.toHaveBeenCalled();
+});
+
+function dshMarkFixture() {
+  const { red, blue, client, p, rerender } = legacyReviewFixture();
+  const mark = "opencode:ses_shared";
+  client.task.mockResolvedValue(blue);
+  rerender(<TaskConversation {...p} task={blue} presentation="panel" />);
+  const upload = (board: object, name = "handoff-board.json") => fireEvent.change(screen.getByLabelText("选择 DSH 标记文件"), {
+    target: { files: [{ name, text: async () => JSON.stringify(board) }] },
+  });
+  return { red, blue, client, p, rerender, mark, upload };
+}
+
+it("applies just one chosen DSH mark on the open card and preserves conflicting manual progress", async () => {
+  const h = dshMarkFixture();
+  fireEvent.click(await screen.findByRole("button", { name: "会话设置" }));
+  h.upload({ lanes: { [h.mark]: "done", [h.red.sessionId]: "incomplete" }, disposition: { [h.mark]: "archive", [h.blue.sessionId]: "trash" } });
+  const select = await screen.findByRole("combobox", { name: "选取 DSH 标记" }) as HTMLSelectElement;
+  expect(screen.getByText("已读取 handoff-board.json")).toBeTruthy();
+  expect(Array.from(select.options, item => item.value)).toEqual(["", h.blue.sessionId, h.mark]);
+  expect(h.p.organize).not.toHaveBeenCalled();
+  fireEvent.change(select, { target: { value: h.mark } });
+  fireEvent.click(screen.getByRole("button", { name: "确认将当前卡进度设为「已完成」" }));
+  await waitFor(() => expect(h.p.organize).toHaveBeenCalledExactlyOnceWith([h.blue], "done"));
+  const changed = { ...h.blue, lane: "todo" as const, revision: 2, manualLane: true };
+  h.client.task.mockResolvedValue(changed);
+  h.rerender(<TaskConversation {...h.p} task={changed} presentation="panel" />);
+  expect(screen.queryByRole("button", { name: "确认将当前卡进度设为「已完成」" })).toBeNull();
+  fireEvent.change(select, { target: { value: h.blue.sessionId } });
+  fireEvent.click(screen.getByRole("button", { name: "确认将当前卡移入回收站" }));
+  await waitFor(() => expect(h.p.organize).toHaveBeenLastCalledWith([changed], "trash"));
+  expect(h.client.reply).not.toHaveBeenCalled();
+});
+
+it("keeps the reviewed filename after cancelling and clears the prior choice when reading a replacement", async () => {
+  const h = dshMarkFixture();
+  fireEvent.click(await screen.findByRole("button", { name: "会话设置" }));
+  const fileInput = screen.getByLabelText("选择 DSH 标记文件");
+  const openPicker = vi.spyOn(fileInput, "click");
+  fireEvent.click(screen.getByRole("button", { name: "核对 DSH 标记文件" }));
+  expect(openPicker).toHaveBeenCalledOnce();
+  h.upload({ lanes: { [h.mark]: "done" } });
+  fireEvent.change(await screen.findByRole("combobox", { name: "选取 DSH 标记" }), { target: { value: h.mark } });
+  fireEvent(fileInput, new Event("cancel", { bubbles: true }));
+  expect(screen.getByText("已读取 handoff-board.json")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /确认将当前卡进度/ })).toBeTruthy();
+  expect(h.p.organize).not.toHaveBeenCalled();
+  h.upload({ lanes: { "opencode:ses_unrelated": "done" } }, "another-board.json");
+  expect(screen.queryByRole("button", { name: /确认将当前卡进度/ })).toBeNull();
+  await screen.findByText("已读取 another-board.json");
+  expect(screen.queryByText("已读取 handoff-board.json")).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "选取 DSH 标记" })).toBeNull();
+  expect(h.p.organize).not.toHaveBeenCalled();
+});
+
+it("rejects a stale DSH target and discards a delayed confirmation after settings close", async () => {
+  const h = dshMarkFixture();
+  const settings = await screen.findByRole("button", { name: "会话设置" });
+  fireEvent.click(settings);
+  h.upload({ lanes: { [h.mark]: "running" }, disposition: { [h.mark]: "archive" } });
+  const select = await screen.findByRole("combobox", { name: "选取 DSH 标记" });
+  fireEvent.change(select, { target: { value: h.mark } });
+  expect(screen.queryByRole("button", { name: /确认将当前卡进度/ })).toBeNull();
+  h.client.task.mockResolvedValueOnce({ ...h.blue, revision: 17 });
+  fireEvent.click(screen.getByRole("button", { name: "确认归档当前卡" }));
+  await screen.findByText("当前卡已变化，请刷新后重新核对。");
+  fireEvent.change(select, { target: { value: h.mark } });
+  let finish!: (row: BoardTask) => void;
+  h.client.task.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  fireEvent.click(screen.getByRole("button", { name: "确认归档当前卡" }));
+  fireEvent.click(settings);
+  await act(async () => finish(h.blue));
+  expect(h.p.organize).not.toHaveBeenCalled();
+});
+
+async function openPortableDraft() {
+  fireEvent.click(await screen.findByRole("button", { name: "会话设置" }));
+  fireEvent.click(await screen.findByRole("button", { name: "跨设备接续草稿" }));
+}
+
+it("selects the full portable draft for keyboard copying when the host denies clipboard access", async () => {
+  const writeText = vi.fn().mockRejectedValue(new DOMException("denied", "NotAllowedError"));
+  Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+  const h = legacyReviewFixture();
+  await openPortableDraft();
+  const exported = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "传到另一设备的草稿副本" });
+  fireEvent.click(screen.getByRole("button", { name: "复制跨设备草稿" }));
+  await screen.findByText("已选中草稿副本，请按 ⌘/Ctrl+C 复制。");
+  expect(document.activeElement).toBe(exported);
+  expect([exported.selectionStart, exported.selectionEnd]).toEqual([0, exported.value.length]);
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(exported.value);
+  expect(h.storage(h.old).read().value).toMatchObject({ text: "保留旧卡原文" });
+  expect(h.client.reply).not.toHaveBeenCalled();
+});
+
+it("transfers only draft text across separate boards and store scopes, with explicit target confirmation", async () => {
+  const h = legacyReviewFixture();
+  await openPortableDraft();
+  const encoded = (screen.getByRole("textbox", { name: "传到另一设备的草稿副本" }) as HTMLTextAreaElement).value;
+  expect(JSON.parse(encoded)).toEqual({ format: "newma.session-draft.v1", source: h.old.sessionId, text: "保留旧卡原文" });
+  expect(h.storage(h.old).read().value).toMatchObject({ text: "保留旧卡原文", model: "old-model" });
+  h.unmount();
+  const dest = clientFixture(), row = h.blue, p = props(dest);
+  dest.task.mockResolvedValue(row);
+  const storage = composerStorage(dest, "source", JSON.stringify([row.id, row.sessionId]));
+  storage.save({ text: "", model: "destination-model" });
+  render(<TaskConversation {...p} task={row} presentation="panel" />);
+  await openPortableDraft();
+  const input = screen.getByRole("textbox", { name: "粘贴另一设备的草稿副本" });
+  fireEvent.change(input, { target: { value: encoded.replace("opencode:ses_shared", "opencode:ses_other") } });
+  await screen.findByText("工具或原生会话 ID 与当前卡不一致。");
+  expect(screen.queryByRole("button", { name: "确认保存到当前卡的空草稿" })).toBeNull();
+  fireEvent.change(input, { target: { value: encoded } });
+  await screen.findByText("保留旧卡原文");
+  expect(storage.read().value).toEqual({ text: "", model: "destination-model" });
+  fireEvent.click(screen.getByRole("button", { name: "确认保存到当前卡的空草稿" }));
+  await screen.findByText("已保存到当前卡的草稿，发送前仍可编辑。");
+  expect(storage.read().value).toMatchObject({ text: "保留旧卡原文", model: "destination-model" });
+  expect(screen.queryByRole("textbox", { name: "粘贴另一设备的草稿副本" })).toBeNull();
+  expect(dest.reply).not.toHaveBeenCalled();
+});
+
+it("blocks cross-device copies when a delivery becomes unknown and discards a confirmation after closing", async () => {
+  const h = legacyReviewFixture();
+  h.rerender(<TaskConversation {...h.p} task={h.blue} presentation="panel" />);
+  await openPortableDraft();
+  const encoded = JSON.stringify({ format: "newma.session-draft.v1", source: h.red.sessionId, text: "另一台电脑的文字" });
+  fireEvent.change(screen.getByRole("textbox", { name: "粘贴另一设备的草稿副本" }), { target: { value: encoded } });
+  const confirm = screen.getByRole("button", { name: "确认保存到当前卡的空草稿" });
+  h.client.task.mockResolvedValueOnce({ ...h.blue, session: { ...details(h.blue.sessionId).session, lastReply: {
+    status: "unconfirmed", id: "unknown", sessionId: h.blue.sessionId, answer: "", error: "" } } });
+  fireEvent.click(confirm);
+  await screen.findByText("当前卡状态已变化，请刷新后重新核对。");
+  expect(h.storage(h.blue).read()).toEqual({});
+  let finish!: (value: BoardTask) => void;
+  h.client.task.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  fireEvent.click(confirm);
+  fireEvent.click(screen.getByRole("button", { name: "跨设备接续草稿" }));
+  await act(async () => finish(h.blue));
+  expect(h.storage(h.blue).read()).toEqual({});
+  expect(h.client.reply).not.toHaveBeenCalled();
 });

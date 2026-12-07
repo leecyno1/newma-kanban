@@ -35,6 +35,7 @@ import { FileReferenceLink, ReferenceRun } from "./FileReferences";
 import { turnPermissionView } from "./turn-permission-display";
 import { isPlainKey } from "./conversation-keyboard";
 import { projectDiskChanged } from "./project-disk-events";
+import { ActivityTrace, runTraceSteps } from "./ActivityTrace";
 
 const streamRecords = connectionRecords<RunStreamState>();
 const pendingRecords = connectionRecords<RunInputReceipt>();
@@ -1140,6 +1141,7 @@ export const RunStream = memo(function RunStream({ run, client, composerTarget, 
     request: { adapter: run.request.adapter, targetId: run.request.targetId } }),
   [run.id, run.taskId, run.status, run.request.adapter, run.request.targetId]);
   const model = state.model?.source + "-native" === run.request.adapter ? state.model : undefined;
+  const trace = useMemo(() => runTraceSteps(state.order, state.tools), [state.order, state.tools]);
   return <ReferenceRun.Provider value={run.id}><div className="kb-run-stream" aria-label="原生执行过程">
     {state.continued !== undefined && <small>{state.continued ? "继续本卡原生会话" : "本卡独立原生会话"} · {run.request.adapter === "openclaw-native" ? "OpenClaw 外部权限" : state.mode === "review" ? "代码审查 · 只读" : state.mode === "compact" ? "整理上下文" : state.mode === "plan" ? "规划 · 只读" : ["workspace-write", "manual-edit"].includes(state.mode || "") ? "工程编辑" : "只读"}{state.effort ? " · 请求强度 " + state.effort : ""}{state.variant ? " · 请求变体 " + state.variant : ""}</small>}
     {model && <small className="kb-run-model" aria-label="本轮模型记录"
@@ -1157,6 +1159,7 @@ export const RunStream = memo(function RunStream({ run, client, composerTarget, 
     <RunThreadId.Provider value={run.nativeThreadId}>{timelineChunks.map(({ order, kinds }, index) => <TimelineChunk key={index} order={order} kinds={kinds} state={state} inputs={inputs} run={timelineRun} client={client}
       complete={complete} synced={synced} subtaskStopEnabled={subtaskStopEnabled} approvalFeedback={approvalFeedback}
       approvalFeedbackEnabled={approvalFeedbackEnabled} projectLabel={projectLabel} reread={interactive ? rereadRecords : undefined} reading={reading} />)}</RunThreadId.Provider>
+    <ActivityTrace key={JSON.stringify([client.draftScope?.(), key, run.gatewayTaskId])} steps={trace} live={!complete && synced} />
     {state.diff && <div data-kb-history-anchor="diff"><DiffBlock title="本轮累计差异" diff={state.diff} /></div>}
     {run.nativeRecovery ? <section className="kb-history-note"><small>原轮次已核验 · {labels[run.status] || run.status} · 未重新执行任务</small>
       {run.answer && <StreamText text={run.answer} streaming={false} anchor="recovered-answer" />}</section>

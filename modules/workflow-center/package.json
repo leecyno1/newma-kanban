@@ -1,19 +1,21 @@
 {
   "name": "@newma-desk/workflow-center",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "dev:standalone": "VITE_BASE_PATH=/ vite",
+    "dev:standalone": "vite --base /",
     "build": "tsc --noEmit && vite build",
-    "build:standalone": "VITE_BASE_PATH=/ npm run build",
+    "build:standalone": "npm run build -- --base /",
     "test": "npm run test:run",
     "test:run": "vitest run",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
+    "hermes-desktop:build": "vite build --config vite.hermes-desktop.config.ts",
+    "hermes:build": "vite build --config vite.hermes.config.ts",
     "sessions:build": "vite build --config vite.sessions.config.ts",
-    "sessions:local": "PYTHONPATH=backend backend/.venv/bin/python -m newma_workflow.workflow_runtime.local_sessions --frontend-dist dist-sessions"
+    "sessions:local": "uv run --project backend --no-sync -- python -m newma_workflow.workflow_runtime.local_sessions --frontend-dist dist-sessions"
   },
   "dependencies": {
     "@lezer/highlight": "1.2.5",

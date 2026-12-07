@@ -3,15 +3,25 @@ import React from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { SessionBoard } from "../../modules/workflow-center/src/SessionBoard";
+import { desktopSessionBoardParent } from "../../modules/workflow-center/src/session-board-model";
 
 const bridge = vi.hoisted(() => ({ connect: vi.fn() }));
 vi.mock("@newma-desk/mod-sdk", async original => ({ ...await original<typeof import("@newma-desk/mod-sdk")>(), connectModHost: bridge.connect }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
+it("accepts only the exact loopback origin issued by the desktop proxy", () => {
+  const origin = `http://${"a".repeat(36)}.localhost:64027`;
+  const parse = (url: string) => desktopSessionBoardParent(new URLSearchParams({ deskSessionParentOrigin: url }).toString());
+  expect(parse(origin)).toBe(origin);
+  for (const invalid of [`${origin}/`, `${origin}?x=1`, origin.replace("64027", "65536"), origin.replace("http:", "https:"), "http://localhost:64027"]) {
+    expect(parse(invalid)).toBeUndefined();
+  }
+});
+
 async function mount(capabilities: string[] = ["sessions.open"]) {
   const snapshot = { source: "newma-hermes", scope: "default", fetchedAt: new Date().toISOString(), truncated: false, capabilities,
     sessions: ["first", "second"].map(id => ({ id, title: id, status: "idle", projectId: "p", projectName: "test",
-      model: "native", attention: "", pinned: false, readOnly: false, updatedAt: null, url: `https://newma.example/?session=${id}` })) };
+      model: "native", attention: "", pinned: false, readOnly: id === "second", updatedAt: null, url: `https://newma.example/?session=${id}` })) };
   let update!: (config: any) => void;
   const config = { modId: "workflow-sessions", instanceId: "synthetic-instance", user: { id: "alice" }, workspace: { id: "workspace" },
     session: { id: "synthetic-session", accessToken: "synthetic-token", expiresAt: "2099-01-01T00:00:00Z" },
@@ -28,14 +38,45 @@ async function mount(capabilities: string[] = ["sessions.open"]) {
   return host;
 }
 
+it("keeps a cloud-only board from linking to an unconfigured local console", async () => {
+  await mount();
+  expect(screen.queryByRole("link", { name: /本地 CLI 会话控制台/ })).toBeNull();
+});
+
 it("opens a card via the existing host without a popup or new tab", async () => {
   const open = vi.spyOn(window, "open").mockImplementation(() => null);
   const host = await mount();
   fireEvent.click(screen.getByRole("button", { name: "在右侧打开：first" }));
   await waitFor(() => expect(screen.getByRole("button", { name: "在右侧打开：first" }).getAttribute("aria-pressed")).toBe("true"));
   expect(host.invokeAction).toHaveBeenLastCalledWith("sessions.open", { sessionId: "first", scope: "default" });
+  expect(screen.getByRole("status").textContent).toBe("已在右侧打开原会话");
   expect(screen.queryByRole("dialog")).toBeNull();
   expect(open).not.toHaveBeenCalled();
+});
+
+it("labels a known read-only card before and after host confirmation", async () => {
+  const host = await mount();
+  const card = screen.getByRole("button", { name: "在右侧打开：second" });
+  expect(card.textContent).toContain("在右侧查看（只读）");
+  fireEvent.click(card);
+  await waitFor(() => expect(screen.getByRole("status").textContent).toBe("已在右侧打开只读历史"));
+  expect(host.invokeAction).toHaveBeenLastCalledWith("sessions.open", { sessionId: "second", scope: "default" });
+});
+
+it("publishes the new snapshot Context before acknowledging a page refresh", async () => {
+  const host = await mount();
+  const context = host.setContextProvider.mock.calls[0][0];
+  const refresh = host.setUiActionHandler.mock.calls[0][0];
+  const fetchedAt = new Date(Date.now() - 1000).toISOString();
+  host.invokeAction.mockResolvedValueOnce({ source: "newma-hermes", scope: "next-profile",
+    fetchedAt, truncated: false, capabilities: [], sessions: [] });
+  await act(async () => {
+    expect(await refresh("sessions.refresh")).toEqual({ refreshed: true });
+    const expected = { data: { asOf: fetchedAt, freshness: "fresh", summary: { visible: 0 } },
+      actions: [{ id: "sessions.refresh", label: "刷新会话", available: true }] };
+    expect(context()).toMatchObject(expected);
+    expect(host.publishContext.mock.calls.at(-1)?.[0]).toMatchObject(expected);
+  });
 });
 
 it("old hosts offer an explicit link without silently opening a new conversation", async () => {

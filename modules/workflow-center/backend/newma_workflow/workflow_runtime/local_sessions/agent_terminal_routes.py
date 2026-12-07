@@ -263,7 +263,7 @@ class AgentTerminals:
                 raise ValueError("原生会话已变化，请重新核验后跟随")
             if observation["nativeId"] == card["nativeId"] or observation["cwd"] != str(workspace):
                 raise ValueError("只能跟随同一工程中的另一原会话；旧卡历史未改动")
-            session_id = card["tool"] + ":" + observation["nativeId"]
+            session_id = card["id"].rsplit(":", 1)[0] + ":" + observation["nativeId"]
             new_card = self.catalog.refresh_session(session_id)
             record = self.catalog.records.get(session_id)
             source_verified = bool(record and (record.get("source") == "cli" if card["tool"] == "claude" else

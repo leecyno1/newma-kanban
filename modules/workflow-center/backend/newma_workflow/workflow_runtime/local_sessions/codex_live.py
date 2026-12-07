@@ -89,9 +89,11 @@ class CodexLive:
                     if card["nativeId"] not in loaded:
                         if was_waiting or card.get("replyMode") in {"steer", "live-start"} or card.get("liveTurnId"):
                             card.pop("replyMode", None); card.pop("liveTurnId", None)
-                            card.update(status="unknown", replySupported=False, statusReason="原运行端未返回该会话，状态待核验",
+                            card.update(active=False, ownerDetected=True, ownerUnverified=True, status="unknown", replySupported=False,
+                                        statusReason="原运行端未返回该会话，状态待核验",
                                         replyReason="原会话状态暂不可核验，请刷新后重试")
                         continue
+                    card.pop("ownerUnverified", None)
                     try:
                         thread = self.read(rpc, card["nativeId"])
                         turn = self.active_turn(thread)
@@ -120,7 +122,7 @@ class CodexLive:
                                     statusReason="原会话等待审批/输入，请在原工具处理" if waiting else "原会话活动中，当前轮次暂不可核验",
                                     replyReason="当前轮次暂不可核验，请刷新后重试")
                     elif state["type"] == "notLoaded":
-                        card.update(status="unknown", replySupported=False,
+                        card.update(active=False, ownerUnverified=True, status="unknown", replySupported=False,
                                     statusReason="原会话已不在运行端中，请刷新后核验", replyReason="原会话当前不可核验")
                     else:
                         # The live server can report the finished turn before its
@@ -144,7 +146,8 @@ class CodexLive:
                 was_waiting = card.pop("waitingFor", None)
                 if was_waiting or card.get("replyMode") in {"steer", "live-start"} or card.get("liveTurnId"):
                     card.pop("replyMode", None); card.pop("liveTurnId", None)
-                    card.update(status="unknown", replySupported=False, statusReason="Codex 原运行端连接失效，状态待核验",
+                    card.update(active=False, ownerDetected=True, ownerUnverified=True, status="unknown", replySupported=False,
+                                statusReason="Codex 原运行端连接失效，状态待核验",
                                 replyReason="Codex 原运行端连接失效，请刷新后核验")
             return {"connected": False, "reason": "Codex 本地接口不可用或目录不匹配；不会自动启动替代服务"}
 

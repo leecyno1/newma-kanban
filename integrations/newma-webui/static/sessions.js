@@ -1585,10 +1585,12 @@ async function loadSession(sid){
   const privateSessionRead=!!(opts.privateSessionRead||opts.privateSessionId);
   let prefetchedSessionData=opts.prefetchedSessionData||null;
   if(opts.atomicHandoff){
+    const generationBeforePrefetch=_sessionLoadGeneration;
     if(!privateSessionRead)throw new Error('atomic handoff requires private session read');
     prefetchedSessionData=prefetchedSessionData
       ? _assertExactPrivateSessionRead(prefetchedSessionData,sid,true)
       : await _prefetchAtomicHandoffSession(sid);
+    if(generationBeforePrefetch!==_sessionLoadGeneration||!navigationCurrent())return false;
   }
   if(privateSessionRead) _privateSessionDetailIds.add(sid);
   const prefetchedModelResolved=!!(opts.atomicHandoff&&prefetchedSessionData);
@@ -1611,6 +1613,16 @@ async function loadSession(sid){
   // Mark this session as the in-flight load. Subsequent loadSession() calls
   // will overwrite this; stale awaits use the mismatch to bail out (#1060).
   _loadingSessionId = sid;
+  const generation=++_sessionLoadGeneration;
+  const loadCurrent=()=>generation===_sessionLoadGeneration&&_loadingSessionId===sid&&navigationCurrent();
+  function staleLoad(){
+    if(loadCurrent())return false;
+    if(generation===_sessionLoadGeneration&&_loadingSessionId===sid){
+      _loadingSessionId=null;
+      _rearmActiveSessionStream();
+    }
+    return true;
+  }
   if(currentSid!==sid&&typeof _uploadPendingFilesSyncProgressForSession==='function')_uploadPendingFilesSyncProgressForSession(sid);
   // Reset scroll state for fresh session navigation — the reader expects to
   // land at the bottom of the new transcript, not wherever a stale unpin flag
@@ -1633,19 +1645,7 @@ async function loadSession(sid){
     if(typeof window._clearPendingSelections==='function') window._clearPendingSelections();
     if(typeof _clearQueueCardDisplay==='function') _clearQueueCardDisplay(currentSid);
     await _saveComposerDraftNow(currentSid, ($('msg') || {}).value || '', S.pendingFiles ? [...S.pendingFiles] : []);
-    if(!navigationCurrent()){
-      if(_loadingSessionId===sid)_loadingSessionId=null;
-      _rearmActiveSessionStream();
-      return false;
-    }
-    // The awaited draft save above yields the event loop. If another
-    // loadSession() started for a different session while we were waiting
-    // (rapid switch B→C), _loadingSessionId now points at that newer load —
-    // bail out before the destructive state-clearing block below so this stale
-    // continuation can't wipe S.messages / write the loading placeholder /
-    // close streams for the session the user actually landed on (#1060 guard,
-    // extended to cover the new pre-switch await).
-    if (_loadingSessionId !== sid) return;
+    if(staleLoad())return false;
     // Snapshot the live turn before msgInner is replaced. Preserves the activity
     // timer, partial response, and tool cards so switching back does not rebuild
     // the stream UI from scratch.
@@ -1752,12 +1752,9 @@ async function loadSession(sid){
       }
     }
   } catch(e) {
+    if(staleLoad())return false;
     const profileMismatch=_sessionProfileMismatchFromError(e);
     if(profileMismatch && profileMismatch.profile && !opts.skipProfileResolve){
-      if (_loadingSessionId !== sid) {
-        _rearmActiveSessionStream();
-        return;
-      }
       try{
         if(typeof showToast==='function') showToast(`Switching to ${profileMismatch.profile} profile for this session…`,2200);
         await _switchProfileForSessionLoad(profileMismatch.profile);
@@ -1766,13 +1763,11 @@ async function loadSession(sid){
         // navigated to a different session. If we no longer own the load, bail
         // before clearing _loadingSessionId or retrying so the stale
         // continuation can't hijack the UI back to the old target.
-        if (_loadingSessionId !== sid) {
-          _rearmActiveSessionStream();
-          return;
-        }
+        if(staleLoad())return false;
         if (_loadingSessionId === sid) _loadingSessionId = null;
         return loadSession(sid,{...opts,skipProfileResolve:true,force:true});
       }catch(switchErr){
+        if(staleLoad())return false;
         e=switchErr;
       }
     }
@@ -1838,6 +1833,7 @@ async function loadSession(sid){
     }
     return false;
   }
+  if(staleLoad())return false;
   // Guard: api() may have redirected (401) and returned undefined; in that case
   // the browser is already navigating away, so abort the rest of this flow.
   // No self-heal: 401 is transient auth expiry — the session still exists
@@ -1851,16 +1847,6 @@ async function loadSession(sid){
     _rearmActiveSessionStream();
     return false;
   }
-  // Stale response? A newer loadSession() call has already started (#1060).
-  if (_loadingSessionId !== sid) {
-    // #2971: a newer in-flight load owns the final stream arming, but until it
-    // assigns S.session and reaches startSessionStream() the currently-shown
-    // session must not be left stream-dead by our top-of-function teardown.
-    // Re-arm the genuinely-displayed S.session (idempotent — no-ops once the
-    // newer load arms its own sid).
-    _rearmActiveSessionStream();
-    return false;
-  }
   // #2980: if this (current) load resolved a hidden pre-compression snapshot,
   // follow the backend's continuation hint to the visible continuation so a
   // mobile reload mid-compression doesn't strand the user on a hidden snapshot.
@@ -1871,11 +1857,6 @@ async function loadSession(sid){
   if(continuationSid&&continuationSid!==sid&&!opts.skipContinuationResolve){
     _loadingSessionId=null;
     return loadSession(continuationSid,{...opts,skipLineageResolve:true,skipContinuationResolve:true,force:true});
-  }
-  if(!navigationCurrent()){
-    if(_loadingSessionId===sid)_loadingSessionId=null;
-    _rearmActiveSessionStream();
-    return false;
   }
   S.session=data.session;
   if(typeof normalizeVisibleSessionRecord==='function') normalizeVisibleSessionRecord(S.session);
@@ -2030,19 +2011,19 @@ async function loadSession(sid){
     // Switching between active sessions should rebuild the live worklog from
     // this session's INFLIGHT snapshot, not leave prior-session rows in place.
     if(typeof clearLiveToolCards==='function') clearLiveToolCards();
-    if(typeof _stagePrefetchedSessionMessageData==='function'){
+    if(!opts.refreshLiveHistory&&typeof _stagePrefetchedSessionMessageData==='function'){
       _stagePrefetchedSessionMessageData(sid,{prefetchedSessionData,});
     }
     try {
-      await _ensureMessagesLoaded(sid,{force:_keepStaleUntilLoaded});
+      await _ensureMessagesLoaded(sid,{force:_keepStaleUntilLoaded,navigationGuard:loadCurrent});
     } catch(e) {
-      if (_loadingSessionId !== sid) return;
+      if(staleLoad())return false;
       S.messages=inflightMessages;
     }
     // A newer A→B→C navigation can start while the fresh active-session
     // transcript read is in flight. Do not merge this session's INFLIGHT tail
     // into the newly selected session after that hand-off.
-    if (_loadingSessionId !== sid) return;
+    if(staleLoad())return false;
     const liveTailPrepared=_prepareRunningLiveTail(S.messages,inflightMessages);
     if(liveTailPrepared){
       S.messages=_dropCurrentTurnAssistantMessages(S.messages);
@@ -2075,7 +2056,7 @@ async function loadSession(sid){
     let didReconnect=false;
     if(INFLIGHT[sid].reattach&&activeStreamId&&typeof attachLiveStream==='function'){
       INFLIGHT[sid].reattach=false;
-      if (_loadingSessionId !== sid) return;
+      if(staleLoad())return false;
       didReconnect=true;
       attachLiveStream(sid, activeStreamId, S.session.pending_attachments||[], {reconnecting:true});
     }
@@ -2143,14 +2124,14 @@ async function loadSession(sid){
     try {
       await _ensureMessagesLoaded(sid,{
         force:_keepStaleUntilLoaded,
-        prefetchedSessionMessagePromise,
+        prefetchedSessionMessagePromise, navigationGuard:loadCurrent,
       });
     } catch (e) {
       // Network errors, server failures, or SSE drops (Chrome error codes 4/5)
       // can cause _ensureMessagesLoaded to throw. Without a try/catch here the
       // "Loading conversation..." div injected at the top of loadSession would
       // persist forever with no recovery path.
-      if (_loadingSessionId !== sid) return;
+      if(staleLoad())return false;
       const _msgInner = $('msgInner');
       if (_msgInner) {
         _msgInner.classList.remove('conversation-loading-active');
@@ -2161,7 +2142,7 @@ async function loadSession(sid){
       return false;
     }
     // Stale? A newer loadSession() call has already started (#1060).
-    if (_loadingSessionId !== sid) return;
+    if(staleLoad())return false;
 
     // Reconstruct tool calls from message metadata, or fall back to session-level summary.
     // (hasMessageToolMetadata already computed inside _ensureMessagesLoaded; S.toolCalls set there.)
@@ -2296,6 +2277,10 @@ async function loadSession(sid){
   }
   return true;
 }
+
+// Session IDs can repeat across profiles and overlapping opens of the same card.
+let _sessionLoadGeneration = 0;
+function sessionBoardNavigationGeneration(){return _sessionLoadGeneration;}
 
 // Atomic handoff prefetches resolved model metadata, so the resolver's own
 // `_modelResolutionDeferred` guard makes this historical branch a no-op:
@@ -3268,7 +3253,7 @@ function _startSessionMessagePrefetch(sid){
 
 function _stagePrefetchedSessionMessageData(sid, opts){
   const data=opts&&opts.prefetchedSessionData;
-  if(!sid||!data||!data.session)return;
+  if(!sid||!data||!data.session||!Array.isArray(data.session.messages))return;
   _prefetchedSessionMessageData.set(String(sid),data);
 }
 
@@ -3364,6 +3349,8 @@ async function _ensureMessagesLoaded(sid, opts) {
   // _ensureMessagesLoaded to fetch and SWAP the new transcript into
   // S.messages in a single frame.
   opts = opts || {};
+  const current=()=>!opts.navigationGuard||opts.navigationGuard();
+  if(!current())return;
   // Already have messages? (e.g. from INFLIGHT restore path, already set)
   if (!opts.force && S.messages && S.messages.length > 0 && S.messages[0] && S.messages[0].role) {
     _clearSameSessionForceReloadHint(sid);
@@ -3383,8 +3370,9 @@ async function _ensureMessagesLoaded(sid, opts) {
       data=await _fetchSessionMessagesForLoad(sid);
     }
   } finally {
-    _clearSameSessionForceReloadHint(sid);
+    if(current())_clearSameSessionForceReloadHint(sid);
   }
+  if(!current())return;
   // Guard: api() may have redirected (401) and returned undefined.
   if (!data || !data.session) return;
   // A message response may settle after a newer session load has taken
@@ -5089,7 +5077,13 @@ if(typeof window!=='undefined') window._invalidateSessionListRenders = _invalida
 // skeleton. The switch sets it before showSessionListSkeleton() and clears it immediately
 // before its own renderSessionList() (and in the failure-restore path).
 let _profileSwitchListEmbargo = false;
-function _setProfileSwitchListEmbargo(on){ _profileSwitchListEmbargo = !!on; }
+let _boardProfileGeneration = 0;
+function _setProfileSwitchListEmbargo(on){
+  if(on) _boardProfileGeneration++;
+  _profileSwitchListEmbargo = !!on;
+}
+// A failed switch also invalidates reads issued before its cookie transition.
+function sessionBoardProfileGeneration(){return _profileSwitchListEmbargo ? null : _boardProfileGeneration;}
 if(typeof window!=='undefined') window._setProfileSwitchListEmbargo = _setProfileSwitchListEmbargo;
 
 function animateNextSessionListRefresh(options={}){

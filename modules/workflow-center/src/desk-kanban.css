@@ -1,7 +1,7 @@
 .desk-kanban { display: flex; flex-direction: column; min-height: 100dvh; background: var(--vibe-bg); color: var(--vibe-text); }
-.desk-kanban-nav { display: flex; gap: 4px; padding: 4px 14px; border-bottom: 1px solid var(--vibe-border); }
-.desk-kanban-nav button { font: inherit; font-size: 12px; padding: 3px 10px; border: 0; border-radius: 5px; background: transparent; color: var(--vibe-text-muted); cursor: pointer; }
-.desk-kanban-nav button[aria-pressed=true] { color: var(--vibe-text); background: var(--vibe-surface-hover); }
+.desk-kanban-nav { display: flex; gap: 16px; padding: 0 16px; background: var(--vibe-surface); border-bottom: 1px solid var(--vibe-border); }
+.desk-kanban-nav button { font: inherit; font-size: 12px; min-height: 32px; padding: 4px 2px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--vibe-text-muted); cursor: pointer; }
+.desk-kanban-nav button[aria-pressed=true] { color: var(--vibe-text); border-bottom-color: var(--vibe-accent); font-weight: 600; }
 .desk-kanban-nav button:focus-visible { outline: 2px solid var(--vibe-accent); outline-offset: 1px; }
 .desk-kanban-local { display: flex; flex: 1; flex-direction: column; min-height: 0; }
 .desk-kanban-local[hidden] { display: none; }

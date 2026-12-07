@@ -31,7 +31,7 @@ it('leaves independent/original-Agent conversations alone; host support must be 
   send({ type: 'capabilities', import: true });
   expect(button.disabled).toBe(false);
   expect(parent.postMessage).toHaveBeenCalledOnce();
-  fireEvent.click(button);
+  act(() => { button.click(); button.click(); });
   const request = parent.postMessage.mock.calls.at(-1)![0];
   expect(request).toMatchObject({ type: 'import-request', source: 'codex', nativeId: 'original', title: '合成任务' });
   send({ type: 'result', requestId: 'other', status: 'opened' });
@@ -86,4 +86,19 @@ it.each([
   expect(screen.getByText('宿主接棒仅支持默认数据目录。请在原工具继续此会话。')).toBeTruthy();
   fireEvent.click(button);
   expect(parent.postMessage).toHaveBeenCalledExactlyOnceWith({ protocol: 'kanban:handoff:v1', type: 'probe' }, 'http://127.0.0.1:5678');
+});
+
+it('sends the selected scope only after a matching host capability and withdraws on close', () => {
+  const { parent, send } = host();
+  const scope = 'a'.repeat(64);
+  const view = render(<KanbanHandoff task={{ ...task, session: { ...task.session!, profileScoped: true, handoffScope: scope } }} />);
+  const button = screen.getByRole('button') as HTMLButtonElement;
+  send({ type: 'capabilities', import: true, scopedStores: { codex: ['b'.repeat(64)] } });
+  expect(button.disabled).toBe(true);
+  send({ type: 'capabilities', import: true, scopedStores: { codex: [scope] } });
+  fireEvent.click(button);
+  const message = parent.postMessage.mock.calls.at(-1)![0];
+  expect(message).toMatchObject({ type: 'scoped-import-request', scope, source: 'codex' });
+  view.unmount();
+  expect(parent.postMessage.mock.calls.at(-1)![0]).toMatchObject({ type: 'withdraw', requestId: message.requestId });
 });

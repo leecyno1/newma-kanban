@@ -43,6 +43,19 @@ it("tracks native turn endings without replacing them with an older local reply"
   store.observe([{ ...source, session: { ...source.session!, lastTurnStatus: "completed", stateObservedAt: 99 } }]);
   expect(store.snapshot().size).toBe(0);
 });
+it("ignores the same completed receipt while Qoder temporarily lacks a turn ID", () => {
+  const store = createTaskResultNotices();
+  const card = { ...task(), currentRun: undefined, session: { id: "qoder:one", tool: "qoder",
+    lastReply: { id: "old", status: "completed" } } } as BoardTask;
+  const returned = (id: string) => ({ ...card, session: { ...card.session!, lastTurnId: id, lastTurnStatus: "completed" as const } });
+  store.observe([returned("first")]);
+  store.observe([card]);
+  expect(store.snapshot().size).toBe(0);
+  store.observe([returned("first")]);
+  expect(store.snapshot().size).toBe(0);
+  store.observe([returned("second")]);
+  expect([...store.snapshot()]).toEqual(["A"]);
+});
 it("resets notices on connection/database changes rather than inheriting another scope", () => {
   let scope = "one"; const client = { draftScope: () => scope };
   function Fixture({ tasks }: { tasks: BoardTask[] }) { const { pending } = useTaskResultNotices(client, tasks); return <output>{pending.size}</output>; }

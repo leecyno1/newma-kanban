@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { SourceLiveApproval, createLocalSessionClient } from "./local-session-client";
+import { matchesOpenCodeReceipt, type SourceLiveApproval, type createLocalSessionClient } from "./local-session-client";
 import { composerStorage } from "./composer-storage";
 import { CodeDiff } from "./CodeDiff";
 import { useAttentionItem } from "./ConversationAttention";
@@ -33,7 +33,7 @@ export function SourceLiveApprovalCard({ approval, taskId, sessionId, revision, 
     deadline.current = setTimeout(() => { if (mounted.current) setWaiting(false); }, 15000);
     try {
       const result = await client.sourceLivePermission(taskId, revision, approval.id, pending.requestId, decision, pending.reviewToken);
-      if (!sessionId.startsWith("opencode:") || result.sessionId !== sessionId.slice("opencode:".length)
+      if (!matchesOpenCodeReceipt(sessionId, result)
           || result.permissionId !== approval.id || !["delivered", "unconfirmed"].includes(result.status)) throw Error("回执身份不匹配");
       const next: DecisionRecord = { ...pending, status: result.status };
       const saveError = storage.save(next);

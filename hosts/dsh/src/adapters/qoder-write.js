@@ -5,6 +5,6 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createJsonlWriter, encodeDir } from './jsonl-write.js'
 
-const { write } = createJsonlWriter({ root: join(homedir(), '.qoder', 'projects'), model: 'kmodel_latest', version: '1.1.81' })
+const { write, prepare } = createJsonlWriter({ root: join(homedir(), '.qoder', 'projects'), model: 'kmodel_latest', version: '1.1.81' })
 
-export { write, encodeDir }
+export { write, prepare, encodeDir }

@@ -1,7 +1,7 @@
 {
   "name": "@handoff/session-sync",
   "private": true,
-  "version": "0.3.1",
+  "version": "0.4.1",
   "description": "newma看板 — a five-column session and task board for DeepSeek Harness.",
   "homepage": "https://github.com/leecyno1/newma-kanban-dsh",
   "repository": {
@@ -30,7 +30,7 @@
       "inject": [
         "@deepseek-ai/dsh-client-ui-session",
         "@deepseek-ai/dsh-client-ui-sidebar",
-        "@deepseek-ai/dsh-client-ui-renderer",
+        "@deepseek-ai/dsh-client-ui-renderer", "@deepseek-ai/dsh-client-ui-conversation", "@deepseek-ai/dsh-client-ui-chat",
         "@deepseek-ai/dsh-client-connection"
       ]
     }

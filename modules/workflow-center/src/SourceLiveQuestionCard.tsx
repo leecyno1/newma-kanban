@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import type { SourceLiveQuestion, createLocalSessionClient } from "./local-session-client";
+import { matchesOpenCodeReceipt, type SourceLiveQuestion, type createLocalSessionClient } from "./local-session-client";
 import { composerStorage } from "./composer-storage";
 import { connectionRecords } from "./conversation-cache";
 import { useImeKeyboardGuard } from "./conversation-keyboard";
@@ -68,7 +68,7 @@ export function SourceLiveQuestionCard({ question, taskId, sessionId, revision, 
     deadline.current = setTimeout(() => { if (mounted.current) setWaiting(false); }, 15000);
     try {
       const result = await client.sourceLiveQuestion(taskId, revision, question.id, pending.requestId, reject ? [] : answers, reject, pending.reviewToken);
-      if (!sessionId.startsWith("opencode:") || result.sessionId !== sessionId.slice("opencode:".length)
+      if (!matchesOpenCodeReceipt(sessionId, result)
           || result.questionId !== question.id || !["delivered", "unconfirmed"].includes(result.status)) throw Error("回执身份不匹配");
       const next: Receipt = { ...pending, status: result.status };
       const failed = storage.save(next);

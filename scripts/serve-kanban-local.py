@@ -6,12 +6,13 @@ import asyncio
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import sys
 import threading
 from collections.abc import Mapping
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 
 import uvicorn
@@ -24,7 +25,8 @@ from vibe_visualization_api.agent_gateway.adapters.codex_native import CodexNati
 from vibe_visualization_api.agent_gateway.adapters.codex_history_revert import supported_binary as codex_history_revert_supported
 from vibe_visualization_api.agent_gateway.adapters.claude_native import ClaudeNativeAdapter
 from vibe_visualization_api.agent_gateway.adapters.opencode_native import OpenCodeNativeAdapter
-from vibe_visualization_api.agent_gateway.adapters.opencode_live import OpenCodeLive
+from vibe_visualization_api.agent_gateway.adapters.opencode_history import OpenCodeHistory
+from vibe_visualization_api.agent_gateway.adapters.opencode_live import OpenCodeLive, OpenCodePermissionsUnavailable
 from vibe_visualization_api.agent_gateway.adapters.opencode_live_receipts import ReliableOpenCodeLive
 from vibe_visualization_api.agent_gateway.adapters.hermes_native import HermesNativeAdapter
 from vibe_visualization_api.agent_gateway.adapters.hermes_launch_policy import HermesIsolatedFactory, HermesOwnedProfiles, configured_model_choice, read_provider_config
@@ -55,14 +57,133 @@ def opencode_source_root(home, environment):
     return ((Path(data_home) if data_home and Path(data_home).is_absolute() else Path(home) / ".local/share") / "opencode")
 
 
-def build_live_opencode(url, environment, receipt_path):
+class BoardOpenCodeConnection(OpenCodeLive):
+    async def _request(self, method, path, workspace, body=None, *, query=None, include_headers=False):
+        data = await super()._request(method, path, workspace, body, query=query, include_headers=include_headers)
+        if method == "GET" and path == "/permission" and isinstance(data, list):
+            # The display adapter omits unprojectable approvals. Their presence cannot prove idle.
+            if any(not isinstance(row, dict) or not row.get("sessionID") or not isinstance(row["sessionID"], str)
+                   or not isinstance(row.get("id"), str) or not re.fullmatch(r"per_[A-Za-z0-9_-]{1,250}", row["id"])
+                   or not isinstance(row.get("permission"), str) for row in data):
+                raise OpenCodePermissionsUnavailable("原 OpenCode 待审批列表暂不可核验")
+        return data
+
+
+class BoardOpenCodeLive(ReliableOpenCodeLive):
+    """A legacy receipt identifies the endpoint, but does not identify its database."""
+    def __init__(self, connection, receipt_path, store_scope):
+        self.store_scope = store_scope
+        super().__init__(connection, receipt_path, service_id="opencode-db:" + store_scope)
+        with closing(self._connect()) as db, db:
+            db.execute("""CREATE TABLE IF NOT EXISTS board_opencode_legacy_reviews (
+                store_scope TEXT, request_id TEXT, status TEXT,
+                PRIMARY KEY(store_scope,request_id,status))""")
+
+    def _pending_legacy(self, db, session, workspace):
+        rows = db.execute("""SELECT r.request_id,r.status FROM opencode_live_receipts r
+            WHERE r.service_id NOT LIKE 'opencode-db:%' AND r.session_id=? AND r.workspace=?
+            AND (r.status='unconfirmed' OR (r.operation='send' AND r.status='delivered'))
+            AND NOT EXISTS (SELECT 1 FROM board_opencode_legacy_reviews a
+                WHERE a.store_scope=? AND a.request_id=r.request_id AND a.status=r.status)
+            ORDER BY r.request_id""", (session, str(workspace), self.store_scope))
+        return [tuple(row) for row in rows]
+
+    def _review_token(self, session, workspace, rows):
+        if rows:
+            data = json.dumps([self.store_scope, session, str(workspace), rows])
+            return hashlib.sha256(data.encode()).hexdigest()
+        return None
+
+    def legacy_pending(self, session, workspace):
+        with closing(self._connect()) as db:
+            return self._review_token(session, workspace, self._pending_legacy(db, session, workspace))
+
+    async def acknowledge_legacy(self, session, workspace, *, target_id, confirm):
+        if not confirm:
+            raise ValueError("请先核验旧版回执")
+        snapshot = await self.view(session, workspace)
+        if (snapshot["status"] != "idle" or snapshot["pendingDelivery"] or snapshot["permissions"]
+                or snapshot["pendingQuestions"] or snapshot["unconfirmedApprovals"] or snapshot["unconfirmedQuestions"]):
+            raise ValueError("当前原端仍有执行或待处理事项，请先核验")
+        with closing(self._connect()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            rows = self._pending_legacy(db, session, workspace)
+            if target_id != self._review_token(session, workspace, rows):
+                raise ValueError("待核验的旧版记录已变化，请刷新")
+            db.executemany("INSERT INTO board_opencode_legacy_reviews VALUES (?,?,?)",
+                           [(self.store_scope, rid, status) for rid, status in rows])
+        return {"status": "acknowledged", "operation": "legacy", "sessionId": session, "targetId": target_id}
+
+
+class BoardOpenCodeSource:
+    """Pin the first available source so a later lookup cannot change a validated fork."""
+    def __init__(self, root):
+        self.root = root
+        self._database = None
+        self._lock = threading.Lock()
+
+    def database(self):
+        from newma_workflow.workflow_runtime.local_sessions.catalog import opencode_database
+        with self._lock:
+            if self._database is None:
+                found = opencode_database(self.root)
+                if found is not None:
+                    try:
+                        self._database = found.resolve(strict=True)
+                    except FileNotFoundError:
+                        return None
+            if self._database and self._database.resolve() != self._database:
+                raise ValueError("原 OpenCode 数据库路径已重定向，请重载看板服务后核验")
+            return self._database
+
+    def scope(self):
+        from newma_workflow.workflow_runtime.local_sessions.catalog import opencode_store_scope
+        database = self.database()
+        return opencode_store_scope(database) if database else None
+
+    def read(self, session, workspace):
+        database = self.database()
+        if database is None:
+            raise ValueError("当前目录缺少 OpenCode 数据库")
+        return OpenCodeHistory([database]).read(session, workspace)
+
+
+class PendingOpenCodeLive:
+    """Allow board startup before OpenCode creates its first database."""
+    def __init__(self, connection, receipt_path, source):
+        self.connection = connection
+        self.receipt_path = receipt_path
+        self.source = source
+        self.bound = None
+        self.lock = threading.Lock()
+
+    def bind_store(self):
+        from newma_workflow.workflow_runtime.local_sessions.opencode_connection import database_connection_hook
+        with self.lock:
+            if self.bound is None:
+                database = self.source.database()
+                if database is None:
+                    raise ValueError("当前目录缺少 OpenCode 数据库")
+                hook = database_connection_hook(database)
+                bound = BoardOpenCodeLive(self.connection, self.receipt_path, self.source.scope())
+                self.connection.client.event_hooks["request"].append(hook)
+                self.bound = bound
+            return self.bound
+
+    async def close(self):
+        if self.bound is not None:
+            await self.bound.close()
+        else:
+            await self.connection.client.aclose()
+
+
+def build_live_opencode(url, environment, receipt_path, opencode_root):
     if not url:
         return None
     password = environment.get("NEWMA_DESK_OPENCODE_LIVE_PASSWORD", "")
     username = environment.get("NEWMA_DESK_OPENCODE_LIVE_USERNAME", "opencode")
-    connection = OpenCodeLive(url, username, password)
-    service_id = str(connection.client.base_url).rstrip("/")
-    return ReliableOpenCodeLive(connection, receipt_path, service_id=service_id)
+    connection = BoardOpenCodeConnection(url, username, password)
+    return PendingOpenCodeLive(connection, receipt_path, BoardOpenCodeSource(opencode_root))
 
 
 def build_codex_live(socket_path, *, home, live_factory, codex_root=None):
@@ -812,6 +933,7 @@ def main():
     if not targets or any(not Path(t["workspace"]).is_dir() for t in targets.values()):
         parser.error("执行目录白名单为空或目录不存在")
     opencode_root = opencode_source_root(Path.home(), os.environ)
+    opencode_history = BoardOpenCodeSource(opencode_root)
     try:
         codex_root = codex_source_root(Path.home(), os.environ)
         codex_live = build_codex_live(args.codex_socket, home=Path.home(), live_factory=CodexLive, codex_root=codex_root)
@@ -841,7 +963,7 @@ def main():
     replies = Replies(store_path=args.receipts_path.resolve(), codex_live=codex_live)
     try:
         source_live = build_live_opencode(args.opencode_live_url, os.environ,
-                                          args.gateway_path.resolve().parent / "opencode-live-receipts.sqlite3")
+                                          args.gateway_path.resolve().parent / "opencode-live-receipts.sqlite3", opencode_root)
     except (ValueError, OSError):
         parser.error("原 OpenCode 服务配置无效；需要明确的本机地址及认证信息")
     qoder_source = QoderSourceProfile(Path.home() / '.qoder') if args.enable_qoder_adoption else None
@@ -889,10 +1011,11 @@ def main():
                 "retain_background_terminals": True} if kind == "codex" else {}),
             **({"mcp_registry": NativeMcpRegistry()} if kind in {"codex", "claude", "opencode"} and args.enable_native_mcp else {}),
             **({"provider_config": opencode_config} if kind == "opencode" else {}),
-            **({"source_databases": [opencode_root / "opencode.db", opencode_root / "opencode-local.db"]} if kind == "opencode" else {}),
-            **({"fork_source_resolver": lambda scope, workspace, tool=kind: task_store.branch_source(scope, workspace, targets, tool)} if kind in {"codex", "claude", "opencode"} else {}),
+            **({"fork_source_resolver": lambda scope, workspace, tool=kind: task_store.branch_source(scope, workspace, targets, tool, opencode_scope=opencode_history.scope() if tool == "opencode" else None)} if kind in {"codex", "claude", "opencode"} else {}),
             **({"resume_source_resolver": lambda scope, workspace, tool=kind: native_adoptions.resolve(scope, workspace, tool)} if native_adoptions and kind in {"codex", "claude"} else {}),
             editable_workspaces=[t["workspace"] for t in targets.values() if t.get("editable") and args.enable_native_edits]) if native else LocalCliAgentAdapter(kind, settings, conversation, ephemeral_sessions=True)
+        if kind == "opencode":
+            adapter.source_history = opencode_history
         adapters.append(adapter)
         catalog_models = models.read({"tool": kind}, Path.home())["models"]
         if native and kind not in {"codex", "claude"}:

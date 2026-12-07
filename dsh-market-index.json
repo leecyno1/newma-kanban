@@ -26,9 +26,21 @@
         ]
       },
       "dist-tags": {
-        "latest": "0.3.1"
+        "latest": "0.4.1"
       },
       "versions": [
+        {
+          "version": "0.4.1",
+          "publishTimestamp": 1796624163,
+          "source": {
+            "type": "git",
+            "url": "https://github.com/leecyno1/newma-kanban-dsh",
+            "commit": "337c5834ed2ee62cbab3bfbb2eb6b6650e1c7874"
+          },
+          "engines": {
+            "dsh": "0.2.2-rc.5"
+          }
+        },
         {
           "version": "0.3.1",
           "publishTimestamp": 1795859484,

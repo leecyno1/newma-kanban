@@ -2,6 +2,25 @@ import type { BoardRun, BoardSnapshot, BoardTask, ReplyReceipt, TaskLane } from 
 import type { BoardCard } from "./dsh-board-sessions";
 import { sameSnapshotValue } from "./snapshot-equality";
 
+export function isLegacyOpenCodeCard(task: BoardTask) {
+  return task.tool === "opencode" && task.source === "session" && !task.nativeSource
+    && /^opencode:(?!store-).+$/.test(task.sessionId || "");
+}
+
+export function isOpenCodeSourceOffline(task?: BoardTask) {
+  return task?.tool === "opencode" && task.source === "session" && !task.nativeSource
+    && !!task.sessionId?.startsWith("opencode:") && task.session?.id !== task.sessionId;
+}
+
+export function scopedOpenCodeNativeId(task: BoardTask) {
+  if (task.tool !== "opencode" || task.source !== "session" || task.nativeSource) return undefined;
+  return /^opencode:store-[a-f0-9]{64}:(.+)$/.exec(task.sessionId || "")?.[1];
+}
+
+export function canReviewOpenCodeSource(task: BoardTask) {
+  return isLegacyOpenCodeCard(task) || (!task.session && !!scopedOpenCodeNativeId(task));
+}
+
 // One viewport plus overscan per lane. More cards arrive on scroll or keyboard navigation.
 export const TASK_CARD_BATCH = 12;
 
@@ -76,7 +95,38 @@ export const BOARD_SOURCE_NAMES = { ...TOOL_NAMES, dsh: "本机 DSH" } as Record
 export type BoardView = "active" | "attention" | "stale" | "archive" | "trash";
 export function taskTime(task: BoardCard) { return task.source === "dsh" ? task.updatedAt : task.session?.updatedAt || task.updatedAt; }
 export function taskDirectory(task: BoardCard) { return task.source === "dsh" ? task.cwd : task.session?.cwd; }
-export function taskProjectKey(task: BoardCard) { return taskDirectory(task) || task.project || "未分组"; }
+/** Preserve path identity (including case and drive roots), ignoring trailing directory separators only. */
+export function projectPathKey(path: string) {
+  if (/^[A-Za-z]:[\\/]/.test(path) || path.startsWith("\\\\")) {
+    return path.replace(/[\\/]+$/, match => /^[A-Za-z]:[\\/]+$/.test(path) ? match[0]! : "");
+  }
+  return path.startsWith("/") ? path.replace(/\/+$/, "") || "/" : path;
+}
+export function taskProjectKey(task: BoardCard) { return projectPathKey(taskDirectory(task) || task.project || "未分组"); }
+/** Labels are presentation only; navigation always uses the original card identity. */
+export function duplicateTaskLabels(tasks: readonly BoardCard[]) {
+  const byTitle = new Map<string, BoardCard[]>();
+  for (const task of tasks) {
+    const group = byTitle.get(task.title);
+    if (group) group.push(task);
+    else byTitle.set(task.title, [task]);
+  }
+  const labels = new Map<string, string>();
+  for (const group of byTitle.values()) {
+    if (group.length < 2) continue;
+    const suffixes = new Map<string, string[]>();
+    for (const task of group) {
+      const suffix = (task.source === "dsh" ? task.nativeId : task.id).slice(-12);
+      const ids = suffixes.get(suffix);
+      if (ids) ids.push(task.id);
+      else suffixes.set(suffix, [task.id]);
+    }
+    for (const [suffix, ids] of suffixes) {
+      for (const id of ids) labels.set(id, ids.length === 1 ? suffix : id);
+    }
+  }
+  return labels;
+}
 const ACTIVE_RUNS = ["submitting", "queued", "running"];
 const ATTENTION = {
   input: { priority: 1, label: "等你审批或回答" },
@@ -84,11 +134,26 @@ const ATTENTION = {
   decision: { priority: 2, label: "审批/回答待核验" },
   run: { priority: 2, label: "执行结果待核验" },
   delivery: { priority: 2, label: "投递结果待核验" },
+  delivered: { priority: 2, label: "已投递 · 等待核验本轮结束" },
   failed: { priority: 3, label: "执行失败" },
   result: { priority: 4, label: "结果待验收" },
   review: { priority: 5, label: "待确认" },
   unknown: { priority: 6, label: "状态待核验" },
 };
+
+function sourceCompletionStatus(task: BoardTask) {
+  const { session } = task;
+  if (!session) return;
+  if (session.waitingFor?.length) return "sourceInput";
+  const reply = session.lastReply;
+  if (reply?.status === "unconfirmed") return "delivery";
+  if ((session.status === "unknown" && session.lastActivityAt
+      && (task.lane === "running" || task.tool === "qoder" && (task.qoderRunObserved || reply?.id))) || session.status === "queued" || session.lastTurnStatus === "inProgress"
+      || (session.status === "unknown" && (session.active || session.ownerDetected || session.ownerUnverified))) return "unknown";
+  if (reply?.status === "delivered" && !(reply.id && reply.id === task.settledReplyId)
+      && !(reply.turnId && reply.turnId === session.lastTurnId
+        && ["completed", "failed", "interrupted"].includes(session.lastTurnStatus || ""))) return "delivered";
+}
 
 export function taskAttention(task: BoardCard): keyof typeof ATTENTION | undefined {
   if (task.disposition !== "active") return;
@@ -99,17 +164,17 @@ export function taskAttention(task: BoardCard): keyof typeof ATTENTION | undefin
     if (run.unconfirmedDecisions) return "decision";
     return;
   }
-  if (session?.status === "attention" && session.waitingFor?.some(kind => kind === "approval" || kind === "input")) return "sourceInput";
+  const sourceStatus = sourceCompletionStatus(task);
+  if (sourceStatus === "sourceInput") return sourceStatus;
   if (task.running) return;
   if (run?.status === "unconfirmed") return "run";
-  if (session?.lastReply?.status === "unconfirmed") return "delivery";
+  if (sourceStatus && task.lane !== "done") return sourceStatus;
   if (task.lane === "done" || (task.lane !== "review" && task.manualLane)) return;
   const operationOnly = !!run?.request?.operation;
   if ((!operationOnly && run?.status === "failed") || (!run && session?.lastTurnStatus === "failed")) return "failed";
   if (task.lane !== "review") return;
   if ((!operationOnly && run?.status === "completed") || (!run && (session?.lastReply?.status === "completed"
-      || session?.lastTurnStatus === "completed"))) return "result";
-  if (session?.lastReply?.status === "delivered") return "delivery";
+      || session?.lastTurnStatus === "completed" || task.observedRunReturn))) return "result";
   if (session?.status === "attention" || session?.status === "unknown" || (task.sessionId && !session)) return "unknown";
   return "review";
 }
@@ -126,8 +191,8 @@ export function taskPrimaryAction(task: BoardCard, reason = taskAttention(task))
   if (reason === "sourceInput") return { action: "open", label: "查看原会话" } as const;
   if (reason === "decision") return { action: "open", label: "核验回复" } as const;
   if (reason === "failed") return { action: "open", label: "查看失败" } as const;
-  if (reason === "unknown" || reason === "delivery" || reason === "run") return { action: "open", label: "查看状态" } as const;
-  if (task.lane === "review" && canOrganize(task)) return { action: "done", label: "确认完成" } as const;
+  if (reason === "unknown" || reason === "delivery" || reason === "delivered" || reason === "run") return { action: "open", label: "查看状态" } as const;
+  if (task.lane === "review" && !taskCompletionBlock(task)) return { action: "done", label: "确认完成" } as const;
   return { action: "open", label: task.sessionId ? "对话" : task.currentRun ? "查看执行" : "启动任务" } as const;
 }
 export function isStale(task: BoardCard, time = Date.now()) {
@@ -147,32 +212,38 @@ export function countTaskViews(tasks: BoardTask[], time = Date.now()): Record<Bo
 }
 export function selectTasks<T extends BoardCard>(tasks: T[], filter: { view: BoardView; query?: string; tool?: string; project?: string }, time = Date.now()) {
   const disposition = filter.view === "archive" || filter.view === "trash" ? filter.view : "active";
-  const query = filter.query?.trim().toLocaleLowerCase() || "";
+  const terms = searchTerms(filter.query);
+  const project = projectPathKey(filter.project || "");
   return tasks.filter(t => t.disposition === disposition
     && (filter.view !== "attention" || taskAttention(t))
     && (filter.view !== "stale" || isStale(t, time))
     && (!filter.tool || t.tool === filter.tool)
-    && (!filter.project || taskProjectKey(t) === filter.project)
-    && (!query || taskSearchText(t).includes(query)));
+    && (!project || taskProjectKey(t) === project)
+    && matchesTaskSearch(t, terms));
 }
 
 /** Facets ignore their own selection, but share the other active conditions. */
 export function taskFilterFacets(tasks: BoardCard[], filter: { view: BoardView; query: string; tool: string; project: string }, time = Date.now()) {
   const views: Record<BoardView, number> = { active: 0, attention: 0, stale: 0, archive: 0, trash: 0 };
+  let dshAttention = 0;
   const tools = new Map<string, number>();
   const projects = new Map<string, { name: string; count: number }>();
-  const query = filter.query.trim().toLocaleLowerCase();
+  const terms = searchTerms(filter.query);
+  const selectedProject = projectPathKey(filter.project);
   for (const task of tasks) {
-    if (query && !taskSearchText(task).includes(query)) continue;
+    if (!matchesTaskSearch(task, terms)) continue;
     const project = taskProjectKey(task);
     const sourceMatches = !filter.tool || task.tool === filter.tool;
-    const projectMatches = !filter.project || project === filter.project;
+    const projectMatches = !selectedProject || project === selectedProject;
     const stale = isStale(task, time);
     const attention = taskAttention(task);
     if (sourceMatches && projectMatches) {
       if (task.disposition === "active") {
         views.active++;
-        if (attention) views.attention++;
+        if (attention) {
+          views.attention++;
+          if (task.source === "dsh") dshAttention++;
+        }
         if (stale) views.stale++;
       } else if (task.disposition === "archive" || task.disposition === "trash") views[task.disposition]++;
     }
@@ -187,12 +258,20 @@ export function taskFilterFacets(tasks: BoardCard[], filter: { view: BoardView; 
       else projects.set(project, { name: task.project || "未分组", count: 1 });
     }
   }
-  return { views, tools, projects };
+  return { views, tools, projects, dshAttention };
 }
 export function canOrganize(task: BoardTask) { return !task.running && task.currentRun?.status !== "unconfirmed"
   && !["submitting", "unconfirmed"].includes(task.currentRun?.fileRestore?.status || "")
   && !["submitting", "unconfirmed"].includes(task.currentRun?.nativeRevert?.status || ""); }
-export const RUN_LABELS = { submitting: "正在提交", queued: "排队中", running: "正在执行", completed: "结果已返回 · 等待确认", failed: "执行失败", cancelled: "已停止", unconfirmed: "执行结果待核验" };
+export function taskCompletionBlock(task: BoardTask, processError = false) {
+  if (task.disposition !== "active") return "请先恢复任务";
+  if (task.lane === "done") return "任务已确认完成";
+  if (!canOrganize(task) || ACTIVE_RUNS.includes(task.currentRun?.status || "")) return "执行尚未结束或结果待核验";
+  if ((processError && task.sessionId) || task.session?.status === "running" || task.session?.lastReply?.status === "running") return "运行状态尚未结束或无法核验";
+  const reason = sourceCompletionStatus(task);
+  return reason ? ATTENTION[reason].label : undefined;
+}
+export const RUN_LABELS = { submitting: "正在提交", queued: "排队中", running: "正在执行", completed: "结果已返回", failed: "执行失败", cancelled: "已停止", unconfirmed: "执行结果待核验" };
 export function runLabel(run: BoardRun) {
   if (ACTIVE_RUNS.includes(run.status)) {
     const attention = [run.pendingApprovals ? ATTENTION.input.label + " · " + run.pendingApprovals + " 项" : "",
@@ -203,10 +282,13 @@ export function runLabel(run: BoardRun) {
   if (run.request?.operation === "review") return "代码审查 · " + (run.status === "running" ? "审查中" : labels[run.status] || RUN_LABELS[run.status]);
   return run.request?.operation === "compact" ? "上下文整理 · " + (labels[run.status] || RUN_LABELS[run.status]) : RUN_LABELS[run.status];
 }
-function taskSearchText(task: BoardCard) {
+function searchTerms(query = "") { return query.toLocaleLowerCase().match(/\S+/g) || []; }
+function matchesTaskSearch(task: BoardCard, terms: readonly string[]) {
+  if (!terms.length) return true;
   const fields = [task.title, task.project, taskDirectory(task), BOARD_SOURCE_NAMES[task.tool]];
   if (task.source !== "dsh") fields.push(task.description, taskDescription(task), task.session?.statusReason);
-  return fields.join(" ").toLocaleLowerCase();
+  const text = fields.join(" ").toLocaleLowerCase();
+  return terms.every(term => text.includes(term));
 }
 export function taskDescription(task: BoardCard) {
   if (task.source === "dsh") return "";
@@ -219,12 +301,19 @@ export function taskSummary(task: BoardCard, reason = taskAttention(task)) {
     if (task.waitingFor) return task.waitingFor === "approval" ? "等你审批 · 请在 DSH 处理" : "等你回答 · 请在 DSH 处理";
     return task.running ? "DSH 正在运行" : "状态待核验";
   }
+  if (task.lane === "done" && !task.running) return "已由你确认完成";
+  if (!task.session && task.source === "session" && task.tool === "opencode" && task.sessionId?.startsWith("opencode:")) {
+    return task.sessionId.startsWith("opencode:store-") ? "此卡的 OpenCode 数据库未连接" : "旧卡未记录来源目录 · 已保留原进度";
+  }
   if (reason === "input" || reason === "decision") return runLabel(task.currentRun!);
+  if ((!reason || reason === "unknown") && task.session?.status === "unknown" && task.session.lastActivityAt) {
+    const time = new Date(task.session.lastActivityAt);
+    return "运行状态待核验" + (Number.isFinite(time.getTime()) ? " · 最后活动 " + time.toLocaleString("zh-CN", { hour12: false }) : "");
+  }
   if (reason) return ATTENTION[reason].label;
   if (task.currentRun?.request?.operation) return runLabel(task.currentRun) + (task.currentRun.status === "completed" ? " · 任务状态保留" : "");
-  if (task.currentRun) return (task.lane === "done" ? "你已确认完成 · " : "") + runLabel(task.currentRun);
+  if (task.currentRun) return runLabel(task.currentRun);
   if (!task.sessionId) return task.description || "待补充需求 · 尚未关联执行会话";
   if (task.running) return "运行中 · " + (task.session?.statusReason || "原生任务执行中");
-  if (task.lane === "done") return "已由你确认完成";
   return task.session?.statusReason || "原会话暂不可见 · 保留任务记录";
 }

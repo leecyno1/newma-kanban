@@ -10,6 +10,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { BLOCK, dedupe } from '../ir.js'
 import { clip } from '../read.js'
 import { fallbackTitle } from '../title.js'
+import { shellQuote } from './jsonl-agent.js'
 
 function dbPath() {
   const root = join(homedir(), '.local', 'share', 'opencode')
@@ -60,7 +61,7 @@ export function listOpenCodeSessions(path, limit = 200) {
 export const adapter = {
   id: 'opencode',
   label: 'OpenCode',
-  resumeCommand: (id, cwd) => `cd ${cwd || '.'} && opencode --session ${id}`,
+  resumeCommand: (id, cwd) => `cd ${shellQuote(cwd || '.')} && opencode --session ${id}`,
   roots() {
     return [dbPath()]
   },
@@ -68,7 +69,8 @@ export const adapter = {
     return listOpenCodeSessions(dbPath(), opts.limit ?? 200)
   },
   async read(path) {
-    const [dbp, sid] = path.split('#')
+    const separator = path.lastIndexOf('#')
+    const dbp = path.slice(0, separator), sid = path.slice(separator + 1)
     const db = openDb(dbp)
     if (!db) return { source: 'opencode', externalId: sid, projectDir: undefined, createdAt: undefined, title: undefined, turns: [] }
     try {

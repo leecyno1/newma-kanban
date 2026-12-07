@@ -1,26 +1,30 @@
 import { readBoardEvents } from "./board-events";
 import { createSharedRead } from "./shared-read";
 import type { DiffHunkContext } from "./diff-model";
+import { taskPriorityWork } from "./task-priority";
 
-export interface ReplyReceipt { id: string; sessionId: string; status: "running" | "delivered" | "completed" | "cancelled" | "unconfirmed" | "reviewed"; answer: string; answerTruncated?: boolean; error: string; canStop?: boolean; stopRequested?: boolean; note?: string; reviewNote?: string; reviewedAt?: string; source?: "local-unreserved"; mode?: "resume" | "steer" | "live-start"; requestedModel?: string; startedAt?: string; completedAt?: string | null; sourceMessageId?: string; sourceId?: string }
+export interface ReplyReceipt { id: string; sessionId: string; status: "running" | "delivered" | "completed" | "cancelled" | "unconfirmed" | "reviewed"; answer: string; answerTruncated?: boolean; error: string; canStop?: boolean; stopRequested?: boolean; note?: string; reviewNote?: string; reviewedAt?: string; source?: "local-unreserved"; mode?: "resume" | "steer" | "live-start"; requestedModel?: string; startedAt?: string; completedAt?: string | null; sourceMessageId?: string; sourceId?: string; turnId?: string }
 export interface ModelChoices { supported: boolean; models: { id: string; label: string }[]; note: string }
 export interface SourceLiveApproval { id: string; permission: string; patterns: string[]; details: string; detailsTruncated: boolean; detailsIncomplete: boolean; canApprove: boolean; reviewToken: string; command?: string; filepath?: string; diff?: string; deliveryStatus?: "unconfirmed" | "delivered" | "acknowledged" }
 export interface SourceLiveQuestion { id: string; questions: { header: string; question: string; options: { label: string; description: string }[]; multiple: boolean; custom: boolean }[]; canAnswer: boolean; reviewToken: string; deliveryStatus?: "unconfirmed" | "delivered" | "acknowledged" }
 export interface SourceLiveTool { id: string; name: string; status: "pending" | "running" | "completed" | "error" | "unknown"; path?: string; label?: string; historyDetail?: boolean; detailAvailable?: boolean }
 export interface SourceLiveToolDetail { name: string; label?: string; status: string; command?: string; input?: string; inputTruncated?: boolean; note?: string; output?: string; error?: string; outputKind?: "diff"; outputPath?: string; outputStart?: number; startsMidLine?: boolean; endsMidLine?: boolean; hunkContext?: import("./diff-model").DiffHunkContext | null; commandTruncated?: boolean; outputTruncated?: boolean; errorTruncated?: boolean; outputWindow?: "head" | "tail" | "page"; previousCursor?: string | null }
-export interface SourceLiveView { status: "idle" | "busy" | "retry" | "unverified"; permissionsAvailable?: boolean; messages: { id: string; role: "user" | "assistant"; text: string; truncated?: boolean; textDetailAvailable?: boolean; tools?: SourceLiveTool[]; toolsTruncated?: boolean }[]; messagesTruncated: boolean; historyCursor?: string | null; fileTargetId?: string | null; permissions: SourceLiveApproval[]; questions?: SourceLiveQuestion[]; pendingQuestions: number; pendingDelivery: boolean; unconfirmedApprovals: string[]; unconfirmedQuestions?: string[] }
-export interface SourceLiveReceipt { status: "delivered" | "unconfirmed"; sessionId: string; messageId: string }
-export interface SourceLiveApprovalReceipt { status: "delivered" | "unconfirmed"; sessionId: string; permissionId: string }
-export interface SourceLiveQuestionReceipt { status: "delivered" | "unconfirmed"; sessionId: string; questionId: string }
+export interface SourceLiveView { legacyReviewToken?: string; status: "idle" | "busy" | "retry" | "unverified"; permissionsAvailable?: boolean; messages: { id: string; role: "user" | "assistant"; text: string; truncated?: boolean; textDetailAvailable?: boolean; tools?: SourceLiveTool[]; toolsTruncated?: boolean }[]; messagesTruncated: boolean; historyCursor?: string | null; fileTargetId?: string | null; permissions: SourceLiveApproval[]; questions?: SourceLiveQuestion[]; pendingQuestions: number; pendingDelivery: boolean; unconfirmedApprovals: string[]; unconfirmedQuestions?: string[] }
+export interface SourceLiveReceipt { storeScope?: string; status: "delivered" | "unconfirmed"; sessionId: string; messageId: string }
+export interface SourceLiveApprovalReceipt { storeScope?: string; status: "delivered" | "unconfirmed"; sessionId: string; permissionId: string }
+export interface SourceLiveQuestionReceipt { storeScope?: string; status: "delivered" | "unconfirmed"; sessionId: string; questionId: string }
 export interface LocalSession {
   id: string; nativeId: string; tool: string; toolName: string; title: string; preview?: string; cwd: string; projectName: string;
   model: string; updatedAt: string | null; status: "attention" | "running" | "queued" | "idle" | "unknown";
-  statusReason: string; active: boolean; ownerDetected: boolean; pinned: boolean; url: string; resumeCommand: string;
+  statusReason: string; active: boolean; ownerDetected: boolean; ownerUnverified?: boolean; pinned: boolean; url: string; resumeCommand: string;
   replySupported: boolean; replyReason: string; lastReply?: ReplyReceipt;
   replyMode?: "resume" | "steer" | "live-start"; liveTurnId?: string; liveCanInterrupt?: boolean;
   waitingFor?: ("approval" | "input")[];
   profileScoped?: boolean;
+  handoffScope?: string;
+  storeScope?: string;
   stateObservedAt?: number;
+  lastActivityAt?: string;
   lastTurnId?: string;
   lastTurnStatus?: "inProgress" | "completed" | "failed" | "interrupted";
 }
@@ -30,6 +34,13 @@ export interface LocalSnapshot {
   providers: { id: string; name: string; installed: boolean; count: number; processCount: number; error: string }[];
 }
 export interface LocalMessage { id?: string; order?: [number, number]; role: string; text: string; truncated?: boolean; textDetailAvailable?: boolean; timestamp?: string; codexItem?: { turnId: string; itemId: string }; tools?: SourceLiveTool[]; toolsTruncated?: boolean }
+export interface StatuslineHistory {
+  title: string;
+  toolName: string;
+  messages: Pick<LocalMessage, "role" | "text" | "truncated">[];
+  nextCursor: string | null;
+  historyNote: string;
+}
 export interface SourceLiveTextPage { messageId: string; role: "user" | "assistant"; text: string; end: number; totalCharacters: number; nextCursor: string | null }
 export interface CodexWatchQuestionPrompt { header: string; question: string; options: { label: string; description: string }[] }
 export type CodexCommandStatus = "inProgress" | "completed" | "failed" | "declined";
@@ -156,10 +167,25 @@ export interface ExecutionOptions {
   enabled: boolean; targetRefresh?: boolean; attachments?: boolean; projectFiles?: boolean; projectChanges?: boolean; projectHistory?: boolean; projectBranches?: boolean; projectCommits?: boolean; projectEditor?: boolean; projectLanguage?: boolean; projectTerminal?: boolean; projectTerminalTabs?: boolean; activeTerminals?: number; targets: { id: string; label: string; editable?: boolean }[];
 adapters: { id: string; label: string; connectionInfo?: boolean; targetIds?: string[]; models: { id: string; label: string; resolvedModel?: string; reasoningEfforts?: { id: string; description?: string }[]; variants?: { id: string }[] }[]; modelsLoading?: boolean; modelsRefreshable?: boolean; modelsError?: string; conversation?: boolean; streaming?: boolean; attachments?: boolean; editing?: boolean; planning?: boolean; compaction?: boolean; review?: boolean; mcp?: boolean; skills?: boolean; commands?: boolean; nativeAgents?: boolean; checkpointBranching?: boolean; fileCheckpointPreview?: boolean; fileCheckpointRestore?: boolean; nativeRevert?: boolean; queuedInput?: boolean; queuedInputLimit?: number; cancelQueuedInput?: boolean; subtaskStop?: boolean; backgroundTaskRefresh?: boolean; subtaskResume?: boolean; backgroundTerminals?: boolean; backgroundTerminalsAfterTurn?: boolean; backgroundTerminalOutput?: boolean; modelSwitch?: boolean; sessionModeSwitch?: boolean; permissionRequests?: boolean; webTools?: boolean; webSearch?: boolean }[]; note: string;
 }
+export interface TaskPriority {
+  important: boolean | null;
+  urgent: boolean | null;
+  complexity: "simple" | "complex" | null;
+  reason?: string;
+  reviewOn?: string;
+}
 export interface BoardTask {
   id: string; sessionId: string | null; title: string; description: string; project: string; tool: string; model: string;
   lane: TaskLane; disposition: TaskDisposition; previousDisposition: TaskDisposition; source: "session" | "manual";
   createdAt: string; updatedAt: string; revision: number; manualLane: boolean; running: boolean; session: LocalSession | null;
+  priority?: TaskPriority | null;
+  priorityRevision?: number;
+  priorityReviewedWork?: string | null;
+  firstStartedRunId?: string;
+  observedRunReturn?: boolean;
+  qoderRunObserved?: boolean;
+  observedTurnId?: string | null;
+  settledReplyId?: string;
   currentRun?: BoardRun;
   branchSource?: { taskId: string; sessionId: string | null; threadId: string; title: string; targetId: string; tool?: "codex" | "claude" | "opencode";
     checkpoint?: { runId: string; turnId: string; position: CheckpointPosition };
@@ -235,6 +261,11 @@ export function createLocalSessionClient() {
       codexWatchEnabled = connection.codexWatchEnabled === true;
     },
     snapshot: () => request<LocalSnapshot>("/api/local-sessions"),
+    statuslineHistory(tool: "codex" | "claude", session: string, scope: string, signal: AbortSignal, before?: string) {
+      const query = new URLSearchParams({ scope });
+      if (before) query.set("before", before);
+      return request<StatuslineHistory>(`/api/local-sessions/statusline/${tool}/${encodeURIComponent(session)}?${query}`, { signal });
+    },
     board: async (signal?: AbortSignal) => decodeBoardSnapshot(await request<BoardWireSnapshot>("/api/local-sessions/board?compact=true", { signal })),
     async watchBoard(receive: (snapshot: BoardSnapshot) => void, signal: AbortSignal, onActivity?: () => void) {
       const response = await fetch("/api/local-sessions/board/events?compact=true", { signal, cache: "no-store", credentials: "same-origin",
@@ -291,7 +322,7 @@ export function createLocalSessionClient() {
     sourceLiveQuestion: (id: string, revision: number, questionId: string, requestId: string, answers: string[][], reject: boolean, reviewToken: string) => request<SourceLiveQuestionReceipt>(
       `/api/local-sessions/tasks/${encodeURIComponent(id)}/source-live/questions/${encodeURIComponent(questionId)}`,
       { method: "POST", body: JSON.stringify({ revision, requestId, answers, reject, reviewToken, confirm: true }) }),
-    sourceLiveAcknowledge: (id: string, revision: number, operation: "permission" | "question", targetId: string, signal?: AbortSignal) => request<{ status: "acknowledged"; sessionId: string; operation: string; targetId: string }>(
+    sourceLiveAcknowledge: (id: string, revision: number, operation: "permission" | "question" | "legacy", targetId: string, signal?: AbortSignal) => request<{ status: "acknowledged"; sessionId: string; storeScope?: string; operation: string; targetId: string }>(
       `/api/local-sessions/tasks/${encodeURIComponent(id)}/source-live/unknown/${operation}/${encodeURIComponent(targetId)}/acknowledge`,
       { method: "POST", body: JSON.stringify({ revision, confirm: true }), signal }),
     branchOptions: (id: string, signal?: AbortSignal) => request<BranchOptions>(`/api/local-sessions/tasks/${encodeURIComponent(id)}/branch-options`, { signal }),
@@ -573,12 +604,16 @@ export function createLocalSessionClient() {
       }, signal, onActivity);
     },
     createTask: (task: TaskWrite) => request<BoardTask>("/api/local-sessions/tasks", { method: "POST", body: JSON.stringify(task) }),
-    editTask: (task: TaskWrite) => request<BoardTask>("/api/local-sessions/tasks/" + encodeURIComponent(task.id), { method: "PATCH", body: JSON.stringify(task) }),
+    editTask: (task: TaskWrite, signal?: AbortSignal) => request<BoardTask>("/api/local-sessions/tasks/" + encodeURIComponent(task.id), { method: "PATCH", body: JSON.stringify(task), signal }),
+    setTaskPriority: (task: Pick<BoardTask, "id" | "revision" | "priorityRevision" | "currentRun" | "observedTurnId" | "priorityReviewedWork" | "firstStartedRunId">, priority: TaskPriority | null) =>
+      request<Pick<BoardTask, "id" | "revision" | "priority" | "priorityRevision" | "priorityReviewedWork">>("/api/local-sessions/tasks/" + encodeURIComponent(task.id) + "/priority",
+        { method: "PATCH", body: JSON.stringify({ revision: task.revision, priorityRevision: task.priorityRevision ?? 0, expectedWork: taskPriorityWork(task), priority }) }),
     changeTasks: (targets: { id: string; revision: number }[], action: TaskAction) => request<TaskResult>("/api/local-sessions/tasks/batch",
       { method: "POST", body: JSON.stringify({ targets, action }) }),
     messages: (id: string, signal?: AbortSignal, before?: string) => request<LocalMessages>(`/api/local-sessions/${encodeURIComponent(id)}/messages${before ? `?before=${encodeURIComponent(before)}` : ""}`, { signal }),
-    async watchMessages(id: string, receive: (messages: LocalMessages) => void, signal: AbortSignal, onActivity?: () => void) {
-      const response = await fetch(`/api/local-sessions/${encodeURIComponent(id)}/messages/events`, { signal, cache: "no-store", credentials: "same-origin",
+    async watchMessages(id: string, receive: (messages: LocalMessages) => void, signal: AbortSignal, onActivity?: () => void, limit?: number) {
+      const query = limit === undefined ? "" : `?limit=${limit}`;
+      const response = await fetch(`/api/local-sessions/${encodeURIComponent(id)}/messages/events${query}`, { signal, cache: "no-store", credentials: "same-origin",
         headers: { Accept: "text/event-stream", "X-Local-Session-Token": token } });
       await readBoardEvents(response, (event, data) => {
         if (event === "unavailable") throw new Error("对话更新暂不可用");
@@ -611,7 +646,15 @@ export function createLocalSessionClient() {
 export function filterLocalSessions(rows: LocalSession[], query: string, tool: string, mode: string) {
   const needle = query.trim().toLocaleLowerCase();
   return rows.filter(row => (!tool || row.tool === tool)
-    && (mode !== "active" || row.active || row.ownerDetected)
+    && (mode !== "active" || row.active || (row.ownerDetected && !row.ownerUnverified))
     && (mode !== "attention" || row.status === "attention")
     && (!needle || `${row.title} ${row.cwd} ${row.toolName}`.toLocaleLowerCase().includes(needle)));
+}
+
+
+/** Older services return only the native ID. Scoped cards require the matching database as well. */
+export function matchesOpenCodeReceipt(sessionId: string, receipt: { sessionId: string; storeScope?: string }) {
+  if (!/^ses_[A-Za-z0-9_-]{1,250}$/.test(receipt.sessionId)) return false;
+  if (receipt.storeScope === undefined) return sessionId === "opencode:" + receipt.sessionId;
+  return /^[a-f0-9]{64}$/.test(receipt.storeScope) && sessionId === `opencode:store-${receipt.storeScope}:${receipt.sessionId}`;
 }

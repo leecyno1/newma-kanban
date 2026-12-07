@@ -20,7 +20,13 @@ try {
       note: '源码工作区已归一；不是已加载或已发布的证明；旧入口保留兼容' }, null, 2))
   } else if (['typecheck', 'build', 'build:standalone', 'build:sessions', 'test:core'].includes(command)) {
     const script = { 'build:sessions': 'sessions:build', 'test:core': 'test' }[command] || command
-    await run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', script], core)
+    if (process.platform === 'win32') {
+      // Invoke npm's JavaScript entry point directly; npm.cmd requires a shell.
+      const npm = process.env.npm_execpath || resolve(dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js')
+      await run(process.execPath, [npm, 'run', script], core)
+    } else {
+      await run('npm', ['run', script], core)
+    }
   } else if (command === 'test:integration') {
     await run(process.execPath, [resolve(desk, 'node_modules/vitest/vitest.mjs'), 'run', '--config', resolve(root, 'tests/desk-integration.config.mjs')], desk)
   } else if (command === 'test:dsh') {

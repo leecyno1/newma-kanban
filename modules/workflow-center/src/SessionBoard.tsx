@@ -1,8 +1,10 @@
-import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, CircleHelp, MessageSquare, Pin, RefreshCw, Search } from "lucide-react";
+import { SessionBoardColumns } from "./SessionBoardColumns";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
+import { RefreshCw, Search } from "lucide-react";
 import { connectModHost, MOD_SDK_VERSION, type ModHostConnection } from "@newma-desk/mod-sdk";
 import type { ModPageContext } from "@newma-desk/contracts";
-import { SESSION_LANES, selectSessions, type SessionSnapshot } from "./session-board-model";
+import { desktopSessionBoardParent, selectSessions, type SessionSnapshot } from "./session-board-model";
 import "./session-board.css";
 import { lazy, Suspense } from "react";
 import { DeskKanban, deskKanbanUrl } from "./DeskKanban";
@@ -10,6 +12,7 @@ import { DeskKanban, deskKanbanUrl } from "./DeskKanban";
 const LocalSessionBoard = lazy(() => import("./LocalSessionBoard").then(module => ({ default: module.LocalSessionBoard })));
 const TaskBoard = lazy(() => import("./TaskBoard").then(module => ({ default: module.TaskBoard })));
 const LocalConversationPage = lazy(() => import("./LocalConversationPage").then(module => ({ default: module.LocalConversationPage })));
+const StatuslineHistoryPage = lazy(() => import("./StatuslineHistoryPage").then(module => ({ default: module.StatuslineHistoryPage })));
 
 type EmbeddedHost = Extract<ModHostConnection, { embedded: true }>;
 // Compare only in memory; credentials must never enter page Context or storage.
@@ -26,6 +29,7 @@ function canReadSessions(config: EmbeddedHost["config"]) {
 export function SessionBoard() {
   if (new URLSearchParams(window.location.search).get("source") === "local") {
     if (new URLSearchParams(window.location.search).get("view") === "conversation") return <Suspense fallback={<p>正在打开对话…</p>}><LocalConversationPage /></Suspense>;
+    if (new URLSearchParams(window.location.search).get("view") === "statusline") return <Suspense fallback={<p>正在打开原会话…</p>}><StatuslineHistoryPage /></Suspense>;
     return <Suspense fallback={<p>正在加载看板…</p>}>{new URLSearchParams(window.location.search).get("view") === "legacy" ? <LocalSessionBoard /> : <TaskBoard />}</Suspense>;
   }
   const localUrl = deskKanbanUrl(import.meta.env.VITE_LOCAL_SESSIONS_ORIGIN);
@@ -63,10 +67,16 @@ function CloudSessionBoard() {
     try {
       const next = await source.invokeAction<SessionSnapshot>("sessions.snapshot", {});
       if (!isCurrent()) return false;
-      if (scope.current !== next.scope) { setProject(""); setSearch(""); setPinnedOnly(false); setOpened(""); setOpening(""); openGeneration.current++; }
-      scope.current = next.scope;
-      setSnapshot(next);
-      setError("");
+      // The host requests Context as soon as the refresh action acknowledges.
+      // Commit the new snapshot and its freshness before returning that receipt.
+      flushSync(() => {
+        if (scope.current !== next.scope) { setProject(""); setSearch(""); setPinnedOnly(false); setOpened(""); setOpening(""); openGeneration.current++; }
+        scope.current = next.scope;
+        setSnapshot(next);
+        setStale(Date.now() - Date.parse(next.fetchedAt) >= 30000);
+        setBusy(false);
+        setError("");
+      });
       return true;
     } catch (reason) {
       if (!isCurrent()) return false;
@@ -109,7 +119,9 @@ function CloudSessionBoard() {
     let disposed = false;
     let connection: ModHostConnection | undefined;
     let unsubscribe: (() => void) | undefined;
-    void connectModHost({ modId: "workflow-sessions", parentOrigin: import.meta.env.VITE_PARENT_ORIGIN || "http://127.0.0.1:5888", sdkVersion: MOD_SDK_VERSION, requestTimeoutMs: 15000, capabilities: ["actions", "context", "theme"] }).then((next) => {
+    const parentOrigin = desktopSessionBoardParent(window.location.search)
+      || import.meta.env.VITE_PARENT_ORIGIN || "http://127.0.0.1:5888";
+    void connectModHost({ modId: "workflow-sessions", parentOrigin, sdkVersion: MOD_SDK_VERSION, requestTimeoutMs: 15000, capabilities: ["actions", "context", "theme"] }).then((next) => {
       if (disposed) { next.close(); return; }
       connection = next;
       if (!next.embedded) { setError("未连接 newma。请从 newma 的工作流 → 会话看板打开；独立页面不会读取登录凭据。"); return; }
@@ -138,7 +150,6 @@ function CloudSessionBoard() {
   }, []);
 
   useEffect(() => {
-    setStale(false);
     if (!snapshot) return;
     const timer = window.setTimeout(() => setStale(true), Math.max(0, 30000 - (Date.now() - Date.parse(snapshot.fetchedAt))));
     return () => window.clearTimeout(timer);
@@ -154,6 +165,7 @@ function CloudSessionBoard() {
   const projects = [...new Map((snapshot?.sessions || []).map((row) => [row.projectId, row.projectName])).entries()];
   const working = snapshot?.sessions.filter((row) => row.status === "running").length;
   const attention = snapshot?.sessions.filter((row) => row.status === "attention").length;
+  const openedReadOnly = snapshot?.sessions.find((row) => row.id === opened)?.readOnly;
   context.current = {
     view: { id: "workflow-sessions", title: "会话看板" },
     visibleBlocks: [{ id: "session-board", type: "kanban", title: "会话状态分栏" }],
@@ -162,32 +174,30 @@ function CloudSessionBoard() {
       summary: { connected: Boolean(snapshot), visible: snapshot ? rows.length : null, running: working ?? null, attention: attention ?? null } },
     actions: [{ id: "sessions.refresh", label: "刷新会话", available: connected && !busy }], tasks: [],
   };
-  useEffect(() => { host.current?.publishContext(context.current); }, [snapshot, stale, search, project, pinnedOnly, busy, connected, opened]);
+  useLayoutEffect(() => { host.current?.publishContext(context.current); }, [snapshot, stale, search, project, pinnedOnly, busy, connected, opened]);
 
   return <main className="session-board-app">
-    <nav className="session-board-toolbar" aria-label="会话来源"><span>newma / Hermes 云端</span><a href="http://127.0.0.1:18964/" target="_blank" rel="noopener noreferrer">打开本地 CLI 会话控制台 ↗</a></nav>
-    <header className="session-board-heading"><div><span className="session-board-eyebrow">NEWMA / SESSION CONTROL</span><h1 data-mod-page-title>会话看板</h1><p>先处理需要你的对话，其余交给 Agent。所有卡片连接原 session。</p></div><div className="session-board-source"><span className={snapshot && !stale ? "is-connected" : ""} />{snapshot ? stale ? "历史快照 · 请刷新" : "已读取 newma 快照" : "未读取会话"}<small>{snapshot ? `Profile：${snapshot.scope} · ${new Date(snapshot.fetchedAt).toLocaleTimeString("zh-CN")}` : "仅当前登录身份可见的云端会话"}</small></div></header>
-    <section className="session-board-metrics" aria-label="会话统计">{[["会话总数", snapshot?.sessions.length], ["运行中", working], ["待你处理", attention]].map(([label, value]) => <div key={label}><span>{label}</span><strong>{value ?? "—"}</strong></div>)}<p><CircleHelp size={16} />空闲不等于任务完成。看板不发送消息，也不控制 Agent 运行。</p></section>
+    <header className="session-board-heading">
+      <div><span className="session-board-eyebrow">newma / Hermes 云端</span><h1 data-mod-page-title>会话看板</h1></div>
+      <div className="session-board-source"><span className={snapshot && !stale ? "is-connected" : ""} />{snapshot ? stale ? "历史快照 · 请刷新" : "已读取 newma 快照" : "未读取会话"}
+        {snapshot && <small>Profile：{snapshot.scope} · {new Date(snapshot.fetchedAt).toLocaleTimeString("zh-CN")}</small>}
+      </div>
+    </header>
+    <section className="session-board-metrics" aria-label="会话统计">
+      {[["待你处理", attention], ["运行中", working], ["会话总数", snapshot?.sessions.length]].map(([label, value]) =>
+        <div key={label}><span>{label}</span><strong>{value ?? "—"}</strong></div>)}
+    </section>
     <div className="session-board-toolbar"><label className="session-board-search"><Search size={16} /><input aria-label="搜索会话" placeholder="搜索会话、项目或模型" value={search} onChange={(event) => setSearch(event.target.value)} /></label><select aria-label="筛选项目" value={project} onChange={(event) => setProject(event.target.value)}><option value="">全部项目</option>{projects.map(([id, name]) => <option key={id} value={id}>{name}</option>)}</select><label><input type="checkbox" checked={pinnedOnly} onChange={(event) => setPinnedOnly(event.target.checked)} />只看置顶</label><label><input type="checkbox" checked={automatic} disabled={!snapshot} onChange={(event) => setAutomatic(event.target.checked)} />15秒更新</label><button onClick={() => void refresh()} disabled={busy || !connected}><RefreshCw size={15} className={busy ? "is-spinning" : ""} />{busy ? "读取中…" : snapshot ? "刷新" : "连接并读取会话"}</button></div>
     {error && <div className="session-board-notice" role="alert">{error}</div>}
-    {snapshot?.capabilities?.includes("sessions.open") && <p className="session-board-chat-hint" role="status">{opening ? "正在打开原会话…" : opened ? "已在右侧打开原会话 · 可直接回复、切换模型" : "点击卡片，在 newma 右侧继续原会话"}</p>}
+    {snapshot?.capabilities?.includes("sessions.open") && <p className="session-board-chat-hint" role="status">
+      {opening ? "正在打开原会话…" : opened
+        ? openedReadOnly ? "已在右侧打开只读历史" : "已在右侧打开原会话"
+        : "点击卡片，在 newma 右侧打开原会话"}
+    </p>}
     {!snapshot && !error && <div className="session-board-notice">点击“连接并读取会话”，读取当前 newma 的会话标题和状态，不读取聊天正文。</div>}
     {snapshot?.truncated && <div className="session-board-notice">本次展示最近更新的 500 个可见会话；更早会话请在原会话列表查找。</div>}
-    <section className="session-board-columns" id="session-board" aria-label="会话看板">{SESSION_LANES.map((lane) => {
-      const cards = rows.filter((row) => row.status === lane.id);
-      return <section key={lane.id} className={`session-board-lane lane-${lane.id}`} aria-label={lane.title}>
-        <header><h2><span />{lane.title}</h2><b>{snapshot ? cards.length : "—"}</b><p>{lane.hint}</p></header>
-        <div className="session-board-cards">{cards.map((card) => <article key={card.id} className={`session-board-card${opened === card.id ? " is-selected" : ""}`}>
-          <button className="session-board-card-open" onClick={() => void openConversation(card.id)} aria-label={`在右侧打开：${card.title}`} aria-pressed={opened === card.id} aria-busy={opening === card.id}>
-            <span className="session-board-card-meta"><span>{card.projectName}</span>{card.pinned && <Pin size={13} aria-label="已置顶" />}</span>
-            <h3>{card.title}</h3>{card.attention && <p className="session-board-attention">{card.attention}</p>}
-            <span className="session-board-card-details"><span>{card.model || "模型未提供"}</span><time>{card.updatedAt ? new Date(card.updatedAt).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" }) : "时间未知"}</time></span>
-            <span className="session-board-card-action">{opening === card.id ? "打开中…" : opened === card.id ? "已在右侧打开" : card.readOnly ? "在右侧查看（只读）" : "在右侧继续对话"}<MessageSquare size={14} /></span>
-          </button>
-          {!snapshot?.capabilities?.includes("sessions.open") && <a href={card.url} target="_blank" rel="noopener noreferrer">打开原会话页面<ArrowUpRight size={15} /></a>}
-        </article>)}{cards.length === 0 && <div className="session-board-empty"><MessageSquare size={20} /><span>{snapshot ? "暂无匹配会话" : "等待连接"}</span></div>}</div>
-      </section>;
-    })}</section>
+    <SessionBoardColumns rows={rows} loaded={Boolean(snapshot)} canOpen={Boolean(snapshot?.capabilities?.includes("sessions.open"))}
+      opened={opened} opening={opening} openLabel="在右侧打开" openConversation={openConversation} />
     <footer className="session-board-footer">仅展示 newma / Hermes 原生云端会话 · 保留原 Profile 可见范围 · 不含 Codex / Qoder · 状态按快照更新</footer>
   </main>;
 }

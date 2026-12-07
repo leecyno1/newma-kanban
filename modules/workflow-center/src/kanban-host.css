@@ -13,7 +13,6 @@
 }
 :root[data-kanban-host] .kb { --kb-todo: #64748b; --kb-incomplete: #d97706; --kb-running: #2563eb; --kb-review: #ea580c; --kb-done: #059669; }
 :root[data-kanban-host][data-theme=dark] .kb { --kb-todo: #94a3b8; --kb-incomplete: #fbbf24; --kb-running: #60a5fa; --kb-review: #fb923c; --kb-done: #34d399; }
-:root[data-kanban-host] .kb :is(h1,h2,h3,b,strong), :root[data-kanban-host] .kb-tabs button.active { font-weight: 500; }
 .kb-card[data-kb-tool=dsh] { --kb-source: #059669; }
 .kb-card[data-kb-tool=codex] { --kb-source: #2563eb; }
 .kb-card[data-kb-tool=qoder] { --kb-source: #9333ea; }

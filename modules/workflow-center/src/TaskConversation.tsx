@@ -1,7 +1,7 @@
 import { Component, useCallback, useEffect, useLayoutEffect, useRef, useState, type Dispatch, type DragEvent, type KeyboardEvent, type ReactNode, type RefObject, type SetStateAction, type SyntheticEvent } from "react";
 import { createPortal } from "react-dom";
 import type { BoardTask, TaskAction, createLocalSessionClient } from "./local-session-client";
-import { TASK_LANES, TOOL_NAMES } from "./task-board-model";
+import { TASK_LANES, TOOL_NAMES, isOpenCodeSourceOffline } from "./task-board-model";
 import type { AttentionReport } from "./ConversationAttention";
 import type { HistoryLocation } from "./task-conversation-route";
 import { isPlainKey, useImeKeyboardGuard } from "./conversation-keyboard";
@@ -128,7 +128,7 @@ function Content({ surface, ...props }: TaskConversationProps & { surface: Conve
   const [failed, setFailed] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const loadFailed = useRef(false);
-  const [history] = useState(() => props.task?.sessionId && !props.task.nativeSource
+  const [history] = useState(() => props.task?.sessionId && !props.task.nativeSource && !isOpenCodeSourceOffline(props.task)
     ? createConversationHistory(props.client, props.task.sessionId) : undefined);
   useEffect(() => {
     if (Renderer || failed || !surface.active) return;
@@ -247,7 +247,7 @@ function ConversationFrame(props: TaskConversationProps) {
       if (target?.isConnected) target.focus({ preventScroll: true });
     }
   }, [task?.id, presentation]);
-  const content = contentTask && <Content key={JSON.stringify([contentTask.id, contentTask.sessionId, !!contentTask.nativeSource])}
+  const content = contentTask && <Content key={JSON.stringify([contentTask.id, contentTask.sessionId, !!contentTask.nativeSource, isOpenCodeSourceOffline(contentTask)])}
     {...props} task={contentTask} surface={surface} />;
   const keyDown = (event: KeyboardEvent) => surfaceKeyDown(surface, event);
   if (presentation === "panel") return <><section {...ime.bind} ref={bindSurface} style={task ? undefined : { display: "none" }} className="kb-conversation-panel" role="region" aria-label="任务对话" onKeyDown={keyDown}

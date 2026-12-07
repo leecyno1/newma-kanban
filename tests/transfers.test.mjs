@@ -136,6 +136,7 @@ test('interrupted source reads remain retryable while interrupted import and ret
   assert.equal(await readFile(transfers.file, 'utf8'), original)
   await assert.rejects(restored.receive('codex', 'import', '', async () => { throw Error('must not write') }), /待核验/)
   await assert.rejects(restored.giveBack('return', 'codex', async () => { throw Error('must not write') }), /待核验/)
+  assert.deepEqual(await restored.verify('return', () => { throw Error('missing evidence must not be inspected') }), { outcome: 'legacy' })
   const result = await restored.receive('codex', 'read', '', async () => ({ sessionId: 'new-host', turns: 1 }), async () => ({}))
   assert.equal(result.id, 'read')
   assert.equal(result.status, 'received')
@@ -183,10 +184,14 @@ test('the HTTP import route retries repaired sources and reuses receipts while u
     const file = join(process.cwd(), 'transfers.json')
     let transfers = new HandoffTransfers(file)
     let creates = 0
-    const ctx = { agents: { async create({ sessionId, seed, agentOptions }) {
+    const host = new Map()
+    const ctx = { sessionQuery: { async readSession(id) { return host.get(id) } }, agents: { async create({ sessionId, seed, agentOptions }) {
       creates++
       assert.ok(seed.some(event => event.type === 'user/message'))
       assert.deepEqual(agentOptions, {})
+      const saved = JSON.parse(await readFile(file, 'utf8')).transfers.at(-1)
+      assert.equal(saved.pending.sessionId, sessionId)
+      host.set(sessionId, { session: { id: sessionId, cwd: process.cwd() }, events: seed })
       if (creates === 2) throw Error('simulated response loss after host write')
       return sessionId
     } } }
@@ -246,10 +251,99 @@ test('the HTTP import route retries repaired sources and reuses receipts while u
       assert.equal(blocked.status, 400)
       assert.match(blocked.body.error, /待核验/)
       assert.equal(creates, 2)
-      assert.deepEqual((await call('getTransfers')).body.result.map(row => row.status), ['received', 'unconfirmed'])
+      const rows = (await call('getTransfers')).body.result
+      assert.deepEqual(rows.map(row => row.status), ['received', 'unconfirmed'])
+      const [knownHostId, uncertainHostId] = [...host.keys()]
+      const full = host.get(uncertainHostId)
+      const checks = rows[1].id
+      assert.equal(rows[1].pendingKind, 'receive')
+      assert.equal(rows[1].pending, undefined)
+      host.set(uncertainHostId, { ...full, events: full.events.slice(0, -1) })
+      assert.deepEqual((await call('verifyTransfer', { id: checks })).body.result, { outcome: 'pending' })
+      host.set(uncertainHostId, host.get(knownHostId))
+      assert.deepEqual((await call('verifyTransfer', { id: checks })).body.result, { outcome: 'pending' })
+      host.set(uncertainHostId, full)
+      assert.deepEqual((await call('verifyTransfer', { id: checks })).body.result, { outcome: 'verified', status: 'received' })
+      transfers = new HandoffTransfers(file)
+      assert.equal((await receive(unknownId)).body.result.hostSessionId, uncertainHostId)
+      assert.equal(creates, 2)
+      const command = (await call('resumeTransfer', { id: checks, side: 'source' })).body.result.command
+      assert.ok(command.includes(' && CODEX_HOME='))
+      assert.ok(command.endsWith(' codex resume ' + unknownId))
     } finally {
       server.closeAllConnections()
       await new Promise(done => server.close(done))
+    }
+  `], { cwd: dir, env: { HOME: dir, USERPROFILE: dir }, timeout: 20000 })
+})
+
+test('return recovery checks the exact native artifact and resumes without a second write', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'kanban-return-recovery-'))
+  t.after(() => rm(dir, { recursive: true }))
+  const entry = pathToFileURL(resolve(root, config.dsh, 'src/index.js')).href
+  const records = pathToFileURL(resolve(root, config.dsh, 'src/transfers.js')).href
+  await promisify(execFile)(process.execPath, ['--input-type=module', '-e', `
+    import assert from 'node:assert/strict'
+    import { appendFile, mkdir, readFile, rename, writeFile, readdir } from 'node:fs/promises'
+    import { dirname, join } from 'node:path'
+    import { invoke } from ${JSON.stringify(entry)}
+    import { HandoffTransfers } from ${JSON.stringify(records)}
+    const cwd = join(process.cwd(), "project's folder")
+    await mkdir(cwd)
+    let sourceUnavailable = false
+    let reads = 0
+    const ctx = {
+      agents: { get() {} },
+      sessionQuery: { async readSession(id) {
+        reads++
+        if (sourceUnavailable) throw Error('source unavailable')
+        return { session: { id, cwd, createdAt: 1 }, events: [
+          { type: 'user/message', time: 1, data: { source: { kind: 'user' }, content: [{ type: 'text', text: '合成回填' }] } },
+        ] }
+      } },
+    }
+    const cmds = { codex: 'codex resume', qoder: 'qoder -r', claude: 'claude --resume' }
+    for (const [target, cli] of Object.entries(cmds)) {
+      const file = join(process.cwd(), target + '.json')
+      let transfers = new HandoffTransfers(file)
+      const call = (method, args) => invoke(ctx, method, args, null, null, transfers)
+      const row = await transfers.receive('codex', 'synthetic-source', '', async () => ({ sessionId: 'host-1', turns: 1 }))
+      const args = { id: row.id, target }
+      sourceUnavailable = true
+      await assert.rejects(call('returnTransfer', args), /source unavailable/)
+      assert.equal(transfers.list()[0].status, 'received')
+      sourceUnavailable = false
+      const save = transfers.save.bind(transfers)
+      transfers.save = () => {
+        if (transfers.list()[0].status === 'returned') throw Error('simulated receipt loss')
+        save()
+      }
+      await assert.rejects(call('returnTransfer', args), /receipt loss/)
+      const [{ pending }] = JSON.parse(await readFile(file, 'utf8')).transfers
+      const original = await readFile(pending.path)
+      assert.equal(pending.kind, 'return')
+      transfers = new HandoffTransfers(file)
+      await assert.rejects(call('returnTransfer', args), /待核验/)
+      await assert.rejects(call('resumeTransfer', { id: row.id, side: 'returned' }), /没有可续聊/)
+      const backup = pending.path + '.original'
+      await rename(pending.path, backup)
+      await writeFile(pending.path, Buffer.alloc(original.length, 'x'))
+      assert.deepEqual(await call('verifyTransfer', { id: row.id }), { outcome: 'pending' })
+      await rename(backup, pending.path)
+      await appendFile(pending.path, '{}\\n')
+      const readsBeforeCheck = reads
+      assert.deepEqual(await call('verifyTransfer', { id: row.id }), { outcome: 'verified', status: 'returned' })
+      transfers = new HandoffTransfers(file)
+      const returned = await call('returnTransfer', args)
+      assert.equal(returned.reused, true)
+      assert.equal(reads, readsBeforeCheck)
+      assert.equal(returned.sessionId, pending.sessionId)
+      const { command } = await call('resumeTransfer', { id: row.id, side: 'returned' })
+      assert.ok(command.startsWith("cd '"))
+      assert.ok(command.endsWith((target === 'codex' ? ' ' : ' && ') + cli + ' ' + pending.sessionId))
+      if (target === 'codex') assert.ok(command.includes(' && CODEX_HOME='))
+      assert.deepEqual(await readdir(dirname(pending.path)), [pending.path.split('/').at(-1)])
+      assert.equal((await readFile(pending.path)).subarray(0, original.length).compare(original), 0)
     }
   `], { cwd: dir, env: { HOME: dir, USERPROFILE: dir }, timeout: 20000 })
 })

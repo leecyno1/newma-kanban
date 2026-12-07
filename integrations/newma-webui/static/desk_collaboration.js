@@ -1461,7 +1461,16 @@
     state.boardSessionOpening=operation;
     const isCurrent=()=>state.boardSessionOpening===operation&&state.activeBinding===binding&&opts.isCurrent();
     try{
-      const loaded=await root.loadSession(sessionId,{prefetchedSessionData:opts.prefetchedSessionData,
+      // Keep the current chat and its draft visible until the target history is ready.
+      const nativeGeneration=root.sessionBoardNavigationGeneration?.();
+      const data=await root._fetchSessionMessagesForLoad(sessionId);
+      const target=data&&data.session;
+      if(!isCurrent()||root.sessionBoardNavigationGeneration?.()!==nativeGeneration||!target||target.session_id!==sessionId
+        ||!root._profileMatchesActiveProfile(target.profile,activeProfileName())||!Array.isArray(target.messages)
+        ||!root.NewmaSessionBoard.projectSessionBoard({sessions:[target]}, {}, root.location.href).sessions.length)return false;
+      const previous=appState()&&appState().session;
+      if(previous&&previous.session_id===sessionId&&!root._profileMatchesActiveProfile(previous.profile,activeProfileName()))return false;
+      const loaded=await root.loadSession(sessionId,{prefetchedSessionData:data,refreshLiveHistory:true,
         skipProfileResolve:true,skipLineageResolve:true,skipContinuationResolve:true,
         skipYoloPrewarm:true,navigationGuard:isCurrent});
       if(!loaded||!isCurrent()||currentSessionId()!==sessionId)return false;

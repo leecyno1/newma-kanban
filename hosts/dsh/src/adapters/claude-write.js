@@ -5,6 +5,6 @@ import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { createJsonlWriter, encodeDir } from './jsonl-write.js'
 
-const { write } = createJsonlWriter({ root: join(homedir(), '.claude', 'projects'), model: 'claude-sonnet-4-5', version: '1.0.0' })
+const { write, prepare } = createJsonlWriter({ root: join(homedir(), '.claude', 'projects'), model: 'claude-sonnet-4-5', version: '1.0.0' })
 
-export { write, encodeDir }
+export { write, prepare, encodeDir }

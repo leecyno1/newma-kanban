@@ -17,7 +17,7 @@ export interface SessionCard {
   pinned: boolean;
   readOnly: boolean;
   updatedAt: string | null;
-  url: string;
+  url?: string;
 }
 export interface SessionSnapshot {
   source: "newma-hermes";
@@ -34,4 +34,14 @@ export function selectSessions(rows: SessionCard[], search: string, project: str
     .sort((a, b) => Number(b.pinned) - Number(a.pinned)
       || (Date.parse(b.updatedAt || "") || 0) - (Date.parse(a.updatedAt || "") || 0)
       || a.id.localeCompare(b.id));
+}
+
+export function desktopSessionBoardParent(search: string): string | undefined {
+  const candidate = new URLSearchParams(search).get("deskSessionParentOrigin");
+  if (!candidate || !/^http:\/\/[a-f0-9]{36}\.localhost:[1-9][0-9]{0,4}$/.test(candidate)) return;
+  try {
+    return new URL(candidate).origin === candidate ? candidate : undefined;
+  } catch {
+    return undefined;
+  }
 }

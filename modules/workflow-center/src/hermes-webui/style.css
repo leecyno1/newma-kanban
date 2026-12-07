@@ -1,0 +1,8 @@
+#newma-hermes-open { width: auto; padding-inline: .5rem; white-space: nowrap; }
+#newma-hermes-board { inset: 0; margin: auto; width: min(94vw, 82rem); max-width: 96vw; max-height: 86dvh; padding: 0; border: 1px solid var(--border); border-radius: 12px; color: var(--text); background: var(--bg);
+  --vibe-font-ui: system-ui, sans-serif; --vibe-font-mono: monospace; --vibe-text: var(--text); --vibe-text-soft: var(--muted);
+  --vibe-text-muted: var(--muted); --vibe-bg: var(--bg); --vibe-surface: var(--panel, var(--bg)); --vibe-border: var(--border);
+  --vibe-accent: var(--accent); --vibe-warning: #ad681a; --vibe-success-text: #438467; --vibe-radius-md: 8px; --vibe-radius-sm: 5px; }
+#newma-hermes-board::backdrop { background: rgb(0 0 0 / 45%); }
+#newma-hermes-board .session-board-app { min-height: 0; }
+#newma-hermes-board { box-sizing: border-box; overscroll-behavior: contain; }

@@ -1,6 +1,12 @@
+import hashlib
 import json
+import os
+import shlex
 import sqlite3
+import subprocess
+import sys
 import time
+from datetime import datetime, timezone
 
 import pytest
 from fastapi.testclient import TestClient
@@ -140,7 +146,6 @@ def test_source_task_detail_storage_failure_keeps_task_and_does_not_fall_back_to
 
 
 def test_opencode_resume_command_uses_cli_session_flag_only_for_default_data_source(tmp_path, monkeypatch):
-    import shlex
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
     monkeypatch.setattr("newma_workflow.workflow_runtime.local_sessions.catalog.executable", lambda tool, home: "/synthetic/bin/opencode" if tool == "opencode" else None)
     catalog = Catalog(tmp_path, process_reader=lambda: [])
@@ -168,6 +173,7 @@ def test_opencode_catalog_reads_explicit_source_root(tmp_path):
     catalog = Catalog(tmp_path / "home", process_reader=lambda: [], opencode_root=root)
     result = catalog.refresh()
     row = next(item for item in result["sessions"] if item["tool"] == "opencode")
+    assert row["handoffScope"] == hashlib.sha256(os.fsencode((root / "opencode.db").resolve())).hexdigest()
     assert row["nativeId"] == "ses_custom"
     assert row["profileScoped"] is True
     assert catalog.records[row["id"]]["db"] == root / "opencode.db"
@@ -192,12 +198,13 @@ def test_opencode_catalog_includes_older_top_level_sessions_without_archived_or_
     assert len(rows) == 225
     assert rows[0]["nativeId"] == "ses_224"
     assert rows[-1]["nativeId"] == "ses_000"
-    assert catalog.records["opencode:ses_000"]["db"] == root / "opencode.db"
+    sid = rows[-1]["id"]
+    assert catalog.records[sid]["db"] == root / "opencode.db"
     assert result["limitPerProvider"] is None
     with client_for(catalog) as client:
         board = client.get("/api/local-sessions/board").json()
-        assert any(task["sessionId"] == "opencode:ses_000" for task in board["tasks"])
-        detail = client.get("/api/local-sessions/opencode:ses_000/messages")
+        assert any(task["sessionId"] == sid for task in board["tasks"])
+        detail = client.get(f"/api/local-sessions/{sid}/messages")
         assert detail.status_code == 200
         assert [message["text"] for message in detail.json()["messages"]] == ["旧会话内容"]
 
@@ -214,8 +221,8 @@ def test_opencode_history_shows_only_visible_conversation(catalog, tmp_path):
             {"type": "reasoning", "text": "Private reasoning"},
         ]):
             db.execute("INSERT INTO part VALUES (?,?,?,?)", ("msg", "ses_source", index, json.dumps(part)))
-    catalog.card("opencode", "ses_source", "Synthetic", str(tmp_path), 0, db=path)
-    assert [m["text"] for m in catalog.messages("opencode:ses_source")["messages"]] == ["Visible answer"]
+    row = catalog.card("opencode", "ses_source", "Synthetic", str(tmp_path), 0, db=path)
+    assert [m["text"] for m in catalog.messages(row["id"])["messages"]] == ["Visible answer"]
 
 
 def test_process_exists_does_not_prove_running(catalog):
@@ -224,6 +231,18 @@ def test_process_exists_does_not_prove_running(catalog):
     card = catalog.refresh()["sessions"][0]
     assert card["ownerDetected"] and not card["replySupported"]
     assert card["status"] != "running"
+
+
+def test_codex_server_in_another_project_keeps_unverified_session_readonly(catalog, tmp_path):
+    card = catalog.card("codex", "fixture-id", "Synthetic", str(tmp_path), 0, native_source="cli")
+    catalog.processes = [{"pid": 42, "tool": "codex", "cwd": str(tmp_path / "other"), "server": True}]
+    catalog._live_status()
+    assert card["ownerDetected"] and not card["replySupported"] and not card["active"]
+    assert card["ownerUnverified"] and card["status"] == "unknown" and "占用情况待核验" in card["statusReason"]
+    assert "本机接口" in card["replyReason"]
+    catalog.processes.append({"pid": 47, "tool": "codex", "cwd": str(tmp_path), "server": False})
+    catalog._live_status()
+    assert card["ownerDetected"] and not card.get("ownerUnverified") and not card["replySupported"]
 
 
 def test_claude_waiting_requires_a_matching_live_owner_and_updates_board(tmp_path):
@@ -260,6 +279,139 @@ def test_claude_waiting_requires_a_matching_live_owner_and_updates_board(tmp_pat
         assert card["status"] == "unknown" and "waitingFor" not in card
 
 
+def test_qoder_board_syncs_existing_cards_from_each_sessions_native_events(catalog, monkeypatch):
+    from newma_workflow.workflow_runtime.local_sessions import catalog as module
+
+    stamp = time.time()
+    monkeypatch.setattr(module.time, "time", lambda: stamp)
+    directory = catalog.home / ".qoder/projects/project"
+
+    def append(sid, kind, *, at=None, content=None, stop=None, **meta):
+        record = {"type": kind, "sessionId": sid, "cwd": str(catalog.home / "project"),
+                  "timestamp": datetime.fromtimestamp(stamp if at is None else at, timezone.utc).isoformat(), **meta}
+        if content is not None:
+            record["message"] = {"content": content, "stop_reason": stop}
+        with (directory / f"{sid}.jsonl").open("a") as stream:
+            stream.write("\n" + json.dumps(record) + "\n")
+
+    for sid in ("skills", "fof", "same-project-history", "historical-open"):
+        append(sid, "user", at=stamp - 3600, content=f"Synthetic {sid}")
+        if sid != "historical-open":
+            append(sid, "assistant", at=stamp - 3600, content="Finished response", stop="end_turn")
+
+    def states(client):
+        response = client.get("/api/local-sessions/board", params={"compact": True})
+        assert response.status_code == 200
+        snapshot = response.json()
+        sessions = {row["id"]: row for row in snapshot["sessions"]}
+        return {task["sessionId"].removeprefix("qoder:"): (task, sessions[task["session"]])
+                for task in snapshot["tasks"] if task["sessionId"] != "qoder:test-session"}
+
+    with client_for(catalog) as client:
+        baseline = states(client)
+        assert baseline["skills"][0]["lane"] == baseline["fof"][0]["lane"] == "incomplete"
+        append("skills", "assistant", content=[{"type": "tool_use", "id": "one"}], stop="tool_use")
+        append("fof", "user", content=[{"type": "tool_result", "tool_use_id": "two"}])
+        append("fof", "attachment", attachment={"type": "task_reminder"})
+        append("fof", "active-leaf", explicit=False)
+        append("same-project-history", "assistant", content=[{"type": "thinking"}], isSidechain=True)
+        append("historical-open", "active-leaf", explicit=False)
+        live = states(client)
+        for sid in ("skills", "fof"):
+            task, session = live[sid]
+            assert task["id"] == baseline[sid][0]["id"]
+            assert task["lane"] == "running" and task["running"]
+            assert session["status"] == "running" and not session["replySupported"]
+            detail = client.get(f"/api/local-sessions/tasks/{task['id']}").json()
+            assert detail["session"]["status"] == "running"
+        assert live["same-project-history"][1]["status"] == "idle"
+        assert live["historical-open"][1]["status"] == "unknown"
+        assert live["historical-open"][0]["lane"] == "incomplete"
+
+        append("skills", "assistant", content="Finished new response", stop="end_turn")
+        append("skills", "last-prompt")
+        finished = states(client)["skills"]
+        assert finished[0]["lane"] == "review" and not finished[0]["running"]
+        assert finished[1]["status"] == "idle" and finished[1]["lastTurnStatus"] == "completed"
+
+        stamp += 121
+        stale = states(client)["fof"]
+        assert stale[0]["lane"] == "running" and not stale[0]["running"]
+        assert stale[1]["lastActivityAt"] == datetime.fromtimestamp(stamp - 121, timezone.utc).isoformat()
+        assert states(client)["fof"][0]["revision"] == stale[0]["revision"]
+        assert stale[1]["status"] == "unknown"
+        append("fof", "user", content="Resume synthetic work")
+        assert states(client)["fof"][0]["lane"] == "running"
+        append("fof", "user", content=[{"type": "text", "text": "[Request interrupted by user]"}])
+        stopped = states(client)["fof"]
+        assert stopped[0]["lane"] == "incomplete" and not stopped[0]["running"]
+        assert stopped[1]["lastTurnStatus"] == "interrupted"
+
+
+def test_qoder_board_reopens_only_for_a_new_identified_result_between_reads(catalog):
+    from newma_workflow.workflow_runtime.local_sessions.tasks import TaskStore
+
+    path = catalog.home / ".qoder/projects/project/test-session.jsonl"
+    sid = "test-session"
+
+    def append(*records):
+        with path.open("a") as stream:
+            for record in records:
+                stream.write("\n" + json.dumps({"sessionId": sid, **record}) + "\n")
+
+    def terminal(number, **fields):
+        return {"type": "assistant", "uuid": f"00000000-0000-4000-8000-{number:012d}",
+                "message": {"id": f"msg_result_{number}", "stop_reason": "end_turn", "content": "result"}, **fields}
+
+    store = TaskStore()
+    with client_for(catalog, task_store=store) as client:
+        def current():
+            board = client.get("/api/local-sessions/board").json()
+            task, = board["tasks"]
+            return task
+
+        def move(action):
+            task = current()
+            result = client.post("/api/local-sessions/tasks/batch", json={"action": action, "targets": [
+                {"id": task["id"], "revision": task["revision"]}]})
+            assert result.status_code == 200 and not result.json()["skipped"]
+
+        old = terminal(1)
+        imported = current()
+        assert imported["lane"] == "incomplete"
+        move("done")
+        # Reproduce an accepted card written by a version without native Qoder IDs.
+        legacy = store.get(imported["id"])
+        legacy.pop("qoderResultBaseline", None)
+        legacy["observedTurnId"] = None
+        with store.db:
+            store._save({key: value for key, value in legacy.items() if key not in {"session", "running"}})
+        assert current()["lane"] == "done"
+        append(old)
+        baseline = current()
+        assert baseline["lane"] == "done"
+        assert baseline["session"]["lastTurnId"] == "msg_result_1"
+
+        new = terminal(2)
+        append({"type": "user", "message": {"content": "New short request"}}, new)
+        finished = current()
+        assert finished["id"] == imported["id"] and finished["lane"] == "review"
+        assert finished["session"]["lastTurnId"] == "msg_result_2"
+        move("done")
+        append(new, old, terminal(3, isSidechain=True), terminal(4, agentId="side-agent"),
+               terminal(5, sessionId="different-session"), {"type": "active-leaf", "explicit": False})
+        stable = current()
+        assert stable["lane"] == "done" and stable["session"]["lastTurnId"] == "msg_result_2"
+
+        append(terminal(6, uuid="malformed"))
+        assert current()["lane"] == "done"
+        move("archive")
+        append(terminal(7))
+        archived = current()
+        assert archived["lane"] == "review" and archived["disposition"] == "archive"
+    store.close()
+
+
 def test_codex_board_includes_history_beyond_the_first_200(catalog):
     root = catalog.home / ".codex"
     root.mkdir()
@@ -294,6 +446,9 @@ def test_codex_custom_home_uses_the_same_profile_for_board_messages_and_models(t
         assert len(ids) == 1
         session_id = next(iter(ids))
         assert session_id.startswith("codex:") and session_id.endswith(":custom")
+        assert board["sessions"][0]["handoffScope"] == hashlib.sha256(os.fsencode(custom.resolve())).hexdigest()
+        assert shlex.split(board["sessions"][0]["resumeCommand"]) == ["env", f"CODEX_HOME={custom.resolve()}", "codex", "resume", "custom"]
+        assert board["sessions"][0]["url"] == ""
         assert board["sessions"][0]["profileScoped"] is True
         messages = client.get(f"/api/local-sessions/{session_id}/messages").json()["messages"]
         assert [item["text"] for item in messages] == ["custom"]
@@ -681,6 +836,28 @@ def test_owner_path_resolution_is_shared_only_within_one_scan(catalog, monkeypat
     assert all(r["card"]["ownerDetected"] and not r["card"]["replySupported"] for r in catalog.records.values())
 
 
+def test_process_executable_identity_survives_spaces_in_desktop_and_cli_paths(monkeypatch):
+    from types import SimpleNamespace
+    from newma_workflow.workflow_runtime.local_sessions import catalog as module
+    exe = {21: "/Applications/Codex Preview.app/Contents/Frameworks/Codex (Renderer)",
+           22: "/Applications/Codex Preview.app/Contents/MacOS/Codex",
+           23: "/Applications/Codex Preview.app/Contents/Resources/codex",
+           24: "/tmp/work space/node",
+           25: "/tmp/work space/qodercli-arm64"}
+    args = {21: "--worker", 22: "--desktop", 23: "app-server --listen stdio://",
+            24: "/opt/@anthropic-ai/claude-code/cli.js", 25: "--resume demo"}
+    def run(cmd, **kwargs):
+        if cmd[0] == "lsof":
+            return SimpleNamespace(stdout="p23\nn/project\n")
+        identities = cmd[-1] == "pid=,comm="
+        return SimpleNamespace(stdout="".join(f"{pid} {path}" + ("" if identities else " " + args[pid]) + "\n"
+                                              for pid, path in exe.items()))
+    monkeypatch.setattr(module.subprocess, "run", run)
+    rows = module.processes()
+    assert [(p["pid"], p["tool"], p["server"]) for p in rows] == [
+        (23, "codex", True), (24, "claude", False), (25, "qoder", False)]
+
+
 def test_process_prefilter_keeps_all_supported_executable_families(monkeypatch):
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -694,17 +871,20 @@ def test_process_prefilter_keeps_all_supported_executable_families(monkeypatch):
     ]
     ps = "\n".join(f"{i+1} {command}" for i, command in enumerate(commands))
     ps += "\n" + "\n".join(f"{i+100} /usr/bin/unrelated --long-option=value" for i in range(100))
+    identities = "\n".join(f"{i+1} {command.split()[0]}" for i, command in enumerate(commands))
     calls = []
     def run(command, **kwargs):
         calls.append(command)
-        return SimpleNamespace(stdout=ps if command[0] == "ps" else "p1\nn/synthetic/project\n", returncode=0)
+        output = identities if command[-1] == "pid=,comm=" else ps if command[0] == "ps" else "p1\nn/synthetic/project\n"
+        return SimpleNamespace(stdout=output, returncode=0)
     monkeypatch.setattr(module.subprocess, "run", run)
     split = Mock(wraps=module.shlex.split); monkeypatch.setattr(module.shlex, "split", split)
     found = module.processes()
     assert [p["tool"] for p in found] == ["codex", "claude", "qoder", "hermes", "opencode", "openclaw", "claude", "hermes", "openclaw", "opencode"]
     assert found[0]["server"] and found[0]["cwd"] == "/synthetic/project"
-    assert len(calls) == 2
-    assert split.call_count == len(commands)
+    assert len(calls) == 3
+    assert split.call_count == 5
+
 
 
 def test_unchanged_jsonl_reuses_only_card_summary_and_still_checks_ownership(catalog, monkeypatch):
@@ -1026,3 +1206,61 @@ def test_receipt_database_has_one_owner(tmp_path):
             ReceiptStore(path)
     finally:
         store.close()
+
+
+def test_receipt_database_lock_crosses_processes_and_releases_on_close(tmp_path):
+    path = tmp_path / "shared receipts.sqlite3"
+    child = [
+        sys.executable, "-X", "utf8", "-c",
+        "import sys; from pathlib import Path; "
+        "from newma_workflow.workflow_runtime.local_sessions.receipt_store import ReceiptStore; "
+        "ReceiptStore(Path(sys.argv[1])).close()",
+        str(path),
+    ]
+    store = ReceiptStore(path)
+    try:
+        result = subprocess.run(child, capture_output=True, text=True, encoding="utf-8", timeout=10)
+        assert result.returncode != 0
+        assert "另一看板服务使用" in result.stderr
+    finally:
+        store.close()
+    subprocess.run(child, capture_output=True, check=True, timeout=10)
+
+
+def test_opencode_same_id_shared_task_store_keeps_legacy_and_both_sources_separate(tmp_path):
+    from newma_workflow.workflow_runtime.local_sessions.tasks import TaskStore
+
+    home = tmp_path / "home"
+    def scan(root, title):
+        root.mkdir(parents=True, exist_ok=True)
+        with sqlite3.connect(root / "opencode.db") as db:
+            db.execute("CREATE TABLE IF NOT EXISTS session(id TEXT PRIMARY KEY,title,directory,time_updated,time_archived,parent_id)")
+            db.execute("INSERT OR REPLACE INTO session VALUES('ses_same',?,?,1,NULL,NULL)", (title, str(tmp_path)))
+        catalog = Catalog(home, process_reader=lambda: [], opencode_root=root)
+        return catalog.refresh()["sessions"][0]
+
+    red = scan(home / ".local/share/opencode", "RED")
+    blue = scan(tmp_path / "blue/opencode", "BLUE")
+    store = TaskStore(tmp_path / "tasks.sqlite")
+    legacy = {**red, "id": "opencode:ses_same", "title": "旧记录"}
+    store.sync([legacy])
+    old = store.session_task(legacy["id"])
+    store.apply([{"id": old["id"], "revision": old["revision"]}], "done", [legacy])
+    store.sync([red])
+    red_task = store.session_task(red["id"])
+    assert red_task["id"] != old["id"]
+    store.apply([{"id": red_task["id"], "revision": red_task["revision"]}], "done", [red])
+    store.close()
+    with_store = TaskStore(tmp_path / "tasks.sqlite")
+    try:
+        with_store.sync([blue])
+        blue_task = with_store.session_task(blue["id"])
+        assert blue_task["id"] not in {old["id"], red_task["id"]}
+        assert blue_task["lane"] != "done"
+        assert with_store.get(old["id"], [blue])["session"] is None
+        with_store.sync([red])
+        assert with_store.session_task(red["id"])["lane"] == "done"
+        assert with_store.get(old["id"])["lane"] == "done"
+        assert with_store.get(blue_task["id"], [red])["session"] is None
+    finally:
+        with_store.close()

@@ -1,7 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Search, X } from "lucide-react";
 import type { BoardTask, createLocalSessionClient } from "./local-session-client";
-import { TASK_LANES, TOOL_NAMES } from "./task-board-model";
+import type { BoardCard } from "./dsh-board-sessions";
+import { TASK_LANES, BOARD_SOURCE_NAMES, duplicateTaskLabels } from "./task-board-model";
 import { findSwitchTasks, indexSwitchTasks, recentSwitchTasks } from "./task-switcher";
 import { isPlainKey, useImeKeyboardGuard } from "./conversation-keyboard";
 import { scrollWithin } from "./conversation-scroll";
@@ -12,8 +13,8 @@ const cached = new WeakMap<object, { scope: string; tasks: BoardTask[] }>();
 const PAGE_SIZE = 20;
 
 /** Navigation only: opening a result never starts, restores or confirms a task. */
-export function TaskQuickSwitcher({ client, tasks, currentId = "", select, close }: {
-  client: ReturnType<typeof createLocalSessionClient>; tasks?: BoardTask[]; currentId?: string;
+export function TaskQuickSwitcher({ client, tasks, currentId = "", select, selectDsh, close }: {
+  client: ReturnType<typeof createLocalSessionClient>; tasks?: BoardCard[]; selectDsh?: (nativeId: string) => void; currentId?: string;
   select: (id: string) => void; close: () => void;
 }) {
   const ime = useImeKeyboardGuard(currentId);
@@ -40,7 +41,9 @@ export function TaskQuickSwitcher({ client, tasks, currentId = "", select, close
   const active = Math.max(0, matches.findIndex(row => row.id === activeId));
   const pageStart = Math.floor(active / PAGE_SIZE) * PAGE_SIZE;
   const visible = matches.slice(pageStart, pageStart + PAGE_SIZE);
-  const preload = useConversationPreload(matches[active], client, true);
+  const activeTask = matches[active];
+  const preload = useConversationPreload(activeTask?.source === "dsh" ? undefined : activeTask, client, true);
+  const duplicateLabels = useMemo(() => duplicateTaskLabels(source), [source]);
 
   useLayoutEffect(() => {
     previousFocus.current = document.activeElement as HTMLElement;
@@ -115,7 +118,7 @@ export function TaskQuickSwitcher({ client, tasks, currentId = "", select, close
     setLoading(false); setError("已取消列表读取，可继续打开已有记录或手动重试。");
     input.current?.focus({ preventScroll: true });
   }
-  function choose(id: string, loadedTask?: BoardTask) {
+  function choose(id: string, loadedTask?: BoardCard) {
     cancelOpen();
     if (choosing.current) return;
     if (client.draftScope?.() !== scope) {
@@ -126,6 +129,10 @@ export function TaskQuickSwitcher({ client, tasks, currentId = "", select, close
     if (id === currentId) { dismiss(); return; }
     preload.cancel();
     const chosen = loadedTask || matches.find(row => row.id === id);
+    if (chosen?.source === "dsh") {
+      if (!selectDsh) return;
+      choosing.current = true; close(); selectDsh(chosen.nativeId); return;
+    }
     if (chosen) prepareConversationCode(chosen, client);
     choosing.current = true; close(); select(id);
   }
@@ -190,7 +197,7 @@ export function TaskQuickSwitcher({ client, tasks, currentId = "", select, close
           aria-posinset={pageStart + i + 1} aria-setsize={matches.length}
           onMouseDown={event => event.preventDefault()} onClick={() => choose(row.id)}>
           <span className={`kb-switcher-status lane-${row.lane}`} aria-hidden="true" />
-          <span className="kb-switcher-title"><strong>{row.title}</strong><small>{row.project || "未分组"} · {TOOL_NAMES[row.tool] || row.tool}{row.model ? ` · ${row.model}` : ""}</small></span>
+          <span className="kb-switcher-title"><strong>{row.title}</strong><small>{row.project || "未分组"} · {BOARD_SOURCE_NAMES[row.tool] || row.tool}{row.source !== "dsh" && row.model ? ` · ${row.model}` : ""}{duplicateLabels.has(row.id) ? " · " + duplicateLabels.get(row.id) : ""}</small></span>
           <small className="kb-switcher-state">{row.id === currentId ? "当前 · " : recent.includes(row.id) ? "最近 · " : ""}{row.disposition === "active" ? TASK_LANES.find(lane => lane.id === row.lane)?.title : row.disposition === "archive" ? "已归档" : "回收站"}</small>
         </button>)}
         {!visible.length && <p className="kb-switcher-empty">{loading ? "正在读取任务…" : query.trim() ? "没有匹配的任务" : "暂无任务"}</p>}
